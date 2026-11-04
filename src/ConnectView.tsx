@@ -3,6 +3,43 @@ import { Database, AlertCircle, CheckCircle2, RotateCw, Table as TableIcon, Cale
 import { format, startOfWeek, endOfWeek, startOfMonth, endOfMonth, startOfYear, endOfYear, subHours, subDays, subMonths, startOfDay, endOfDay } from 'date-fns';
 import { registerDbStations, getAllStations, syncStationListFromDb, findStationByNameOrId } from './tideStations';
 
+function extractStationCode(st: string): string {
+  if (!st || !st.trim()) return '20';
+  const trimmed = st.trim();
+  const stainfoMatch = trimmed.match(/^0*(\d{1,4})[A-Za-z]/);
+  if (stainfoMatch && stainfoMatch[1]) {
+    return String(parseInt(stainfoMatch[1], 10));
+  }
+  if (/^\d+$/.test(trimmed)) {
+    return String(parseInt(trimmed, 10));
+  }
+  const digitsMatch = trimmed.match(/\d+/);
+  if (digitsMatch) {
+    return String(parseInt(digitsMatch[0], 10));
+  }
+  return trimmed;
+}
+
+function to14Digits(val: string, isEnd = false): string {
+  if (!val || !val.trim()) {
+    const now = new Date();
+    if (isEnd) {
+      return format(now, 'yyyyMMddHHmmss');
+    } else {
+      return format(subDays(now, 30), 'yyyyMMddHHmmss');
+    }
+  }
+  const digits = val.replace(/\D/g, '');
+  if (digits.length >= 14) return digits.slice(0, 14);
+  if (digits.length === 12) {
+    return digits + (isEnd && digits.endsWith('59') ? '59' : '00');
+  }
+  if (digits.length === 8) {
+    return digits + (isEnd ? '235959' : '000000');
+  }
+  return digits.padEnd(14, '0');
+}
+
 export default function ConnectView({ 
   onDataLoaded, 
   onStationMetaLoaded,
@@ -18,13 +55,16 @@ export default function ConnectView({
   const [password, setPassword] = useState('');
   const [database, setDatabase] = useState('bako');
   
-  const [selectedTable, setSelectedTable] = useState('data_vsat5');
-  const [stationQuery, setStationQuery] = useState('');
+  const [selectedTable, setSelectedTable] = useState('validdata');
+  const [stationQuery, setStationQuery] = useState('0020BLPP02');
   const [stationSearch, setStationSearch] = useState('');
   const [isStationDropdownOpen, setIsStationDropdownOpen] = useState(false);
   const [stations, setStations] = useState<{id: string, name: string}[]>([]);
-  const [startDate, setStartDate] = useState('');
-  const [endDate, setEndDate] = useState('');
+  const [startDate, setStartDate] = useState('2025-01-01T00:00');
+  const [endDate, setEndDate] = useState('2026-01-01T00:00');
+  const [activePreset, setActivePreset] = useState<string>('year_2025');
+  const [isCustomQuery, setIsCustomQuery] = useState(false);
+  const [customQueryText, setCustomQueryText] = useState('');
   
   const [isLoading, setIsLoading] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
@@ -32,6 +72,15 @@ export default function ConnectView({
   const [successMsg, setSuccessMsg] = useState('');
   const [connStatus, setConnStatus] = useState<'idle' | 'success' | 'error'>('idle');
   const [timePresetMenuPos, setTimePresetMenuPos] = useState<{ x: number, y: number } | null>(null);
+
+  // Perhitungan syntax query MySQL dinamis cepat (range scan index recID)
+  const currentStCode = extractStationCode(stationQuery);
+  const currentStartDigits = to14Digits(startDate, false);
+  const currentEndDigits = to14Digits(endDate, true);
+  const currentStartRecId = `${currentStCode}${currentStartDigits}`;
+  const currentEndRecId = `${currentStCode}${currentEndDigits}`;
+  const dynamicValidDataQuery = `select * FROM ${selectedTable} WHERE recID BETWEEN '${currentStartRecId}' AND '${currentEndRecId}' ORDER BY recID ASC`;
+  const currentValidDataQuery = isCustomQuery && customQueryText.trim() ? customQueryText.trim() : dynamicValidDataQuery;
 
   // Table Repair & Maintenance States
   const [isRepairing, setIsRepairing] = useState(false);
@@ -118,6 +167,8 @@ export default function ConnectView({
   };
 
   const applyTimePreset = (preset: string) => {
+      setActivePreset(preset);
+      setIsCustomQuery(false);
       const now = new Date();
       let start: Date | null = null;
       let end: Date | null = now;
@@ -128,10 +179,12 @@ export default function ConnectView({
                   start = subHours(now, 24);
                   break;
               case '1w':
+              case '7d':
                   start = subDays(now, 7);
                   break;
               case '1m':
-                  start = subMonths(now, 1);
+              case '30d':
+                  start = subDays(now, 30);
                   break;
               case 'today':
                   start = startOfDay(now);
@@ -148,6 +201,14 @@ export default function ConnectView({
               case 'this_year':
                   start = startOfYear(now);
                   end = endOfYear(now);
+                  break;
+              case 'year_2025':
+                  start = new Date(2025, 0, 1, 0, 0, 0);
+                  end = new Date(2026, 0, 1, 0, 0, 0);
+                  break;
+              case 'year_2024':
+                  start = new Date(2024, 0, 1, 0, 0, 0);
+                  end = new Date(2025, 0, 1, 0, 0, 0);
                   break;
               case 'specific_day': {
                   const input = prompt("Masukkan tanggal (YYYY-MM-DD):", format(now, 'yyyy-MM-dd'));
@@ -286,6 +347,10 @@ export default function ConnectView({
       }
 
       // Then fetch actual data
+      const queryOverride = (selectedTable === 'validdata' || selectedTable === 'validdata2') 
+        ? currentValidDataQuery 
+        : undefined;
+
       const res = await fetch('/api/db/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -294,7 +359,8 @@ export default function ConnectView({
             table: selectedTable,
             station: stationQuery,
             startDate: formattedStart,
-            endDate: formattedEnd
+            endDate: formattedEnd,
+            queryOverride
         })
       });
       
@@ -346,7 +412,7 @@ export default function ConnectView({
           }
 
           // Determine generic sensor columns from row keys. Exclude metadata columns
-          const excludeKeys = ['RecId', 'StationID', 'StationId', 'TimeStamp', 'Timestamp', 'CreateData', 'CreateBy', 'Last_Update', 'UpdateBy', 'Prediction', 'Source', 'Operator', 'Remark', 'Interpolation', 'combination', 'Intp'];
+          const excludeKeys = ['RecId', 'recID', 'recId', 'RECID', 'StationID', 'StationId', 'TimeStamp', 'Timestamp', 'CreateData', 'CreateBy', 'Last_Update', 'UpdateBy', 'Prediction', 'Source', 'Operator', 'Remark', 'Interpolation', 'combination', 'Intp'];
           
           Object.keys(row).forEach(k => {
              if (!excludeKeys.includes(k) && !k.startsWith('ErCd')) {
@@ -579,45 +645,6 @@ export default function ConnectView({
                 className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 text-sm font-mono text-slate-700 outline-none focus:bg-white focus:border-sky-500 focus:ring-2 focus:ring-sky-100 transition-all text-center sm:text-left placeholder:text-slate-400" 
               />
             </div>
-
-            <div className="sm:col-span-4">
-              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">
-                Nama Database
-              </label>
-              <input 
-                type="text" 
-                value={database} 
-                onChange={e => setDatabase(e.target.value)} 
-                placeholder="bako"
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 text-sm font-mono text-slate-700 outline-none focus:bg-white focus:border-sky-500 focus:ring-2 focus:ring-sky-100 transition-all placeholder:text-slate-400" 
-              />
-            </div>
-
-            <div className="sm:col-span-4">
-              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">
-                User MySQL
-              </label>
-              <input 
-                type="text" 
-                value={user} 
-                onChange={e => setUser(e.target.value)} 
-                placeholder="root"
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 text-sm font-mono text-slate-700 outline-none focus:bg-white focus:border-sky-500 focus:ring-2 focus:ring-sky-100 transition-all placeholder:text-slate-400" 
-              />
-            </div>
-
-            <div className="sm:col-span-4">
-              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">
-                Password
-              </label>
-              <input 
-                type="password" 
-                value={password} 
-                onChange={e => setPassword(e.target.value)} 
-                placeholder="••••••••"
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 text-sm font-mono text-slate-700 outline-none focus:bg-white focus:border-sky-500 focus:ring-2 focus:ring-sky-100 transition-all placeholder:text-slate-400" 
-              />
-            </div>
           </div>
 
           {isLocalhostApp ? (
@@ -689,7 +716,7 @@ export default function ConnectView({
               <CheckCircle2 className="text-emerald-600 shrink-0 mt-0.5" size={18} />
               <div>
                 <div className="font-bold text-emerald-900">Koneksi Database Berhasil</div>
-                <p className="text-emerald-700 mt-0.5">Terhubung ke database {database || 'MySQL'} di {host}:{port}. Silakan pilih tabel dan stasiun di bawah untuk menarik data.</p>
+                <p className="text-emerald-700 mt-0.5">Terhubung ke database MySQL di {host}:{port}. Silakan pilih tabel dan stasiun di bawah untuk menarik data.</p>
               </div>
             </div>
           )}
@@ -818,21 +845,184 @@ export default function ConnectView({
               )}
             </div>
 
-            <div className="md:col-span-1" onContextMenu={handleTimeContextMenu}>
-              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Mulai Tanggal <span className="text-slate-400 font-normal lowercase tracking-normal">(Opsional)</span></label>
-              <div className="relative">
-                <Calendar className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={16} />
-                <input type="datetime-local" value={startDate} onChange={e => setStartDate(e.target.value)} className="w-full bg-slate-50 border border-slate-200 rounded-lg pl-10 pr-4 py-2.5 text-sm text-slate-700 outline-none focus:ring-2 focus:ring-sky-500" />
+            {/* Fast Presets for Download Time Range */}
+            <div className="md:col-span-2">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 mb-2">
+                <label className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
+                  <Calendar size={14} className="text-sky-600" />
+                  <span>Rentang Waktu Unduh Data (Dinamis)</span>
+                </label>
+                <span className="text-[11px] text-slate-500 font-medium">
+                  Pilih preset cepat atau atur tanggal secara mandiri di bawah
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 p-2 bg-slate-100/90 rounded-xl border border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => applyTimePreset('24h')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${activePreset === '24h' ? 'bg-sky-600 text-white shadow-xs' : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200/60'}`}
+                >
+                  24 Jam Terakhir
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyTimePreset('7d')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${activePreset === '7d' ? 'bg-sky-600 text-white shadow-xs' : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200/60'}`}
+                >
+                  7 Hari
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyTimePreset('30d')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${activePreset === '30d' ? 'bg-sky-600 text-white shadow-xs' : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200/60'}`}
+                >
+                  30 Hari
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyTimePreset('this_month')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${activePreset === 'this_month' ? 'bg-sky-600 text-white shadow-xs' : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200/60'}`}
+                >
+                  Bulan Ini
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyTimePreset('year_2025')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${activePreset === 'year_2025' ? 'bg-sky-600 text-white shadow-xs' : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200/60'}`}
+                  title="Template 2025: 2025-01-01 s.d. 2026-01-01"
+                >
+                  Tahun 2025 (Penuh)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyTimePreset('year_2024')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${activePreset === 'year_2024' ? 'bg-sky-600 text-white shadow-xs' : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200/60'}`}
+                >
+                  Tahun 2024
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyTimePreset('this_year')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${activePreset === 'this_year' ? 'bg-sky-600 text-white shadow-xs' : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200/60'}`}
+                >
+                  Tahun Ini
+                </button>
               </div>
             </div>
 
             <div className="md:col-span-1" onContextMenu={handleTimeContextMenu}>
-              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Sampai Tanggal <span className="text-slate-400 font-normal lowercase tracking-normal">(Opsional)</span></label>
+              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Mulai Tanggal <span className="text-slate-400 font-normal lowercase tracking-normal">(Otomatis/Bebas Diatur)</span></label>
               <div className="relative">
                 <Calendar className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={16} />
-                <input type="datetime-local" value={endDate} onChange={e => setEndDate(e.target.value)} className="w-full bg-slate-50 border border-slate-200 rounded-lg pl-10 pr-4 py-2.5 text-sm text-slate-700 outline-none focus:ring-2 focus:ring-sky-500" />
+                <input 
+                  type="datetime-local" 
+                  value={startDate} 
+                  onChange={e => {
+                    setStartDate(e.target.value);
+                    setActivePreset('custom');
+                    setIsCustomQuery(false);
+                  }} 
+                  className="w-full bg-slate-50 border border-slate-200 rounded-lg pl-10 pr-4 py-2.5 text-sm text-slate-700 outline-none focus:ring-2 focus:ring-sky-500" 
+                />
               </div>
             </div>
+
+            <div className="md:col-span-1" onContextMenu={handleTimeContextMenu}>
+              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Sampai Tanggal <span className="text-slate-400 font-normal lowercase tracking-normal">(Otomatis/Bebas Diatur)</span></label>
+              <div className="relative">
+                <Calendar className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={16} />
+                <input 
+                  type="datetime-local" 
+                  value={endDate} 
+                  onChange={e => {
+                    setEndDate(e.target.value);
+                    setActivePreset('custom');
+                    setIsCustomQuery(false);
+                  }} 
+                  className="w-full bg-slate-50 border border-slate-200 rounded-lg pl-10 pr-4 py-2.5 text-sm text-slate-700 outline-none focus:ring-2 focus:ring-sky-500" 
+                />
+              </div>
+            </div>
+
+            {/* SQL Query Syntax Preview for validdata / validdata2 */}
+            {(selectedTable === 'validdata' || selectedTable === 'validdata2') && (
+              <div className="md:col-span-2 mt-1 p-4 bg-slate-900 rounded-xl border border-slate-800 text-slate-200 shadow-inner">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono mb-2 font-bold uppercase tracking-wider">
+                  <div className="flex items-center gap-2">
+                    <span className="flex items-center gap-1.5 text-sky-400">
+                      <Sparkles size={13} />
+                      Syntax MySQL Dinamis (B-Tree Primary Key recID):
+                    </span>
+                    <span className="text-[10px] bg-sky-950 text-sky-300 border border-sky-800 px-2 py-0.5 rounded font-mono font-normal">
+                      Stasiun {currentStCode} &bull; {selectedTable}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-emerald-400 bg-emerald-950/80 border border-emerald-700/60 px-2 py-0.5 rounded text-[9px] font-mono">
+                      ORDER BY recID ASC
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!isCustomQuery) {
+                          setCustomQueryText(dynamicValidDataQuery);
+                        }
+                        setIsCustomQuery(!isCustomQuery);
+                      }}
+                      className="text-xs text-sky-400 hover:text-sky-300 underline font-sans font-semibold cursor-pointer ml-1"
+                    >
+                      {isCustomQuery ? 'Kembali ke Syntax Dinamis' : 'Edit Query'}
+                    </button>
+                  </div>
+                </div>
+
+                {isCustomQuery ? (
+                  <div className="space-y-2">
+                    <textarea
+                      value={customQueryText}
+                      onChange={e => setCustomQueryText(e.target.value)}
+                      rows={3}
+                      className="w-full font-mono text-xs text-amber-200 bg-slate-950 p-3 rounded-lg border border-amber-500/50 outline-none focus:ring-2 focus:ring-amber-400/50 leading-relaxed"
+                    />
+                    <div className="flex items-center justify-between text-[10px] text-amber-400/80">
+                      <span>*Mode Edit: query di atas akan dieksekusi langsung ke MySQL saat tombol Import Data ditekan.</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsCustomQuery(false);
+                          setCustomQueryText('');
+                        }}
+                        className="text-sky-400 hover:underline font-bold"
+                      >
+                        Reset ke Syntax Dinamis
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="font-mono text-xs text-sky-300 break-all bg-slate-950/90 p-3 rounded-lg border border-slate-800 select-all leading-relaxed shadow-inner">
+                      {currentValidDataQuery}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400 mt-2.5 pt-2 border-t border-slate-800/80">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-slate-400">Rentang Waktu Dinamis:</span>
+                        <code className="text-emerald-400 bg-slate-950 px-1.5 py-0.5 rounded border border-slate-800 font-mono">recID Awal: {currentStartRecId}</code>
+                        <span className="text-slate-500">&rarr;</span>
+                        <code className="text-emerald-400 bg-slate-950 px-1.5 py-0.5 rounded border border-slate-800 font-mono">recID Akhir: {currentEndRecId}</code>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => copyToClipboard(currentValidDataQuery, 'recid-query')}
+                        className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300 font-mono text-[10px] font-bold ml-auto"
+                      >
+                        {copiedCmd === 'recid-query' ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+                        <span>{copiedCmd === 'recid-query' ? 'Tersalin' : 'Salin Syntax'}</span>
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
 
           </div>
 
@@ -845,7 +1035,7 @@ export default function ConnectView({
                   <div>
                     <h4 className="text-sm font-bold text-amber-900">Tabel '{selectedTable}' Belum Ada di Database</h4>
                     <p className="text-amber-800 mt-0.5">
-                      Tabel <code className="font-mono font-bold bg-amber-100 px-1 py-0.5 rounded">{selectedTable}</code> belum ada dalam skema basis data <code className="font-mono font-bold bg-amber-100 px-1 py-0.5 rounded">{database || 'bako'}</code>.
+                      Tabel <code className="font-mono font-bold bg-amber-100 px-1 py-0.5 rounded">{selectedTable}</code> belum ada dalam skema basis data MySQL.
                     </p>
                   </div>
                   <div className="flex items-center gap-3 pt-1">

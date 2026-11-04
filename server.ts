@@ -90,9 +90,53 @@ async function startServer() {
     }
   });
 
+function getStationCode(station: any): string {
+  if (!station || !String(station).trim()) return '20';
+  const trimmed = String(station).trim();
+  const stainfoMatch = trimmed.match(/^0*(\d{1,4})[A-Za-z]/);
+  if (stainfoMatch && stainfoMatch[1]) {
+    return String(parseInt(stainfoMatch[1], 10));
+  }
+  if (/^\d+$/.test(trimmed)) {
+    return String(parseInt(trimmed, 10));
+  }
+  const digitsMatch = trimmed.match(/\d+/);
+  if (digitsMatch) {
+    return String(parseInt(digitsMatch[0], 10));
+  }
+  return trimmed;
+}
+
+function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
+  if (!dateVal) {
+    const now = new Date();
+    if (isEnd) {
+      return `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+    } else {
+      const past = new Date(now.getTime() - 30 * 24 * 3600 * 1000);
+      return `${past.getFullYear()}${String(past.getMonth() + 1).padStart(2, '0')}${String(past.getDate()).padStart(2, '0')}${String(past.getHours()).padStart(2, '0')}${String(past.getMinutes()).padStart(2, '0')}${String(past.getSeconds()).padStart(2, '0')}`;
+    }
+  }
+  if (dateVal instanceof Date && !isNaN(dateVal.getTime())) {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${dateVal.getFullYear()}${pad(dateVal.getMonth() + 1)}${pad(dateVal.getDate())}${pad(dateVal.getHours())}${pad(dateVal.getMinutes())}${pad(dateVal.getSeconds())}`;
+  }
+  const digits = String(dateVal).replace(/\D/g, '');
+  if (digits.length >= 14) {
+    return digits.slice(0, 14);
+  }
+  if (digits.length === 12) {
+    return digits + (isEnd && digits.endsWith('59') ? '59' : '00');
+  }
+  if (digits.length === 8) {
+    return digits + (isEnd ? '235959' : '000000');
+  }
+  return digits.padEnd(14, '0');
+}
+
   // API POST route to fetch data from dynamic connection with auto-repair support
   app.post("/api/db/connect", async (req, res) => {
-    const { host, port, user, password, database, table, station, startDate, endDate } = req.body;
+    const { host, port, user, password, database, table, station, startDate, endDate, queryOverride } = req.body;
     let connection;
     try {
       connection = await mysql.createConnection({
@@ -106,6 +150,8 @@ async function startServer() {
       });
 
       let query = `SELECT * FROM \`${table}\``;
+      const params: any[] = [];
+
       if (table.toLowerCase() === 'stationlist') {
         let rows;
         try {
@@ -120,32 +166,37 @@ async function startServer() {
         return res.json({ success: true, data: rows });
       }
 
-      if (table === 'validdata' || table === 'validdata2') {
-        query = `SELECT StationId, TimeStamp, Interpolation as Intp, Interpolation, combination, Sensor1, Sensor2, Sensor3, Source, Operator FROM \`${table}\``;
+      if (queryOverride && typeof queryOverride === 'string' && queryOverride.trim()) {
+        query = queryOverride.trim();
+      } else if (table === 'validdata' || table === 'validdata2') {
+        // Syntax MySQL dinamis cepat menggunakan clustered B-Tree primary key recID
+        const stCode = getStationCode(station);
+        const startDigits = formatTo14Digits(startDate, false);
+        const endDigits = formatTo14Digits(endDate, true);
+        const startRecId = `${stCode}${startDigits}`;
+        const endRecId = `${stCode}${endDigits}`;
+
+        query = `select * FROM ${table} WHERE recID BETWEEN '${startRecId}' AND '${endRecId}' ORDER BY recID ASC`;
+      } else if (table === 'data_vsat5') {
+        const conditions: string[] = [];
+        if (station && station.trim() !== '') {
+          conditions.push(`\`StationID\` = ?`);
+          params.push(station);
+        }
+        if (startDate) {
+          conditions.push(`TimeStamp >= ?`);
+          params.push(startDate);
+        }
+        if (endDate) {
+          conditions.push(`TimeStamp <= ?`);
+          params.push(endDate);
+        }
+        if (conditions.length > 0) {
+          query += ` WHERE ${conditions.join(' AND ')}`;
+        }
       }
 
-      const params: any[] = [];
-      const conditions: string[] = [];
-
-      if (table === 'data_vsat5' || table === 'validdata' || table === 'validdata2') {
-          if (station && station.trim() !== '') {
-              const stationCol = table === 'data_vsat5' ? 'StationID' : 'StationId'; // Due to schema inconsistencies
-              conditions.push(`\`${stationCol}\` = ?`);
-              params.push(station);
-          }
-          if (startDate) {
-              conditions.push(`TimeStamp >= ?`);
-              params.push(startDate);
-          }
-          if (endDate) {
-              conditions.push(`TimeStamp <= ?`);
-              params.push(endDate);
-          }
-          
-          if (conditions.length > 0) {
-              query += ` WHERE ${conditions.join(' AND ')}`;
-          }
-      }
+      console.log(`[DB Connect] Menjalankan query (${table}): ${query}`);
       
       try {
         const [rows] = await connection.query(query, params);

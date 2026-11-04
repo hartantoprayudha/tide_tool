@@ -6141,7 +6141,7 @@ function DashboardView({ records, z0, trend, datums, title, availableSensors, se
                           <span className="px-2 py-0.5 text-[9px] bg-emerald-200 text-emerald-900 rounded-full font-mono font-black tracking-wide">ONLINE</span>
                         </div>
                         <div className="text-[10px] text-emerald-700 font-mono mt-0.5">
-                          Host: <span className="font-bold">{dbCredentials?.host || '10.10.140.19'}:{dbCredentials?.port || '3306'}</span> &bull; Basis Data: <span className="font-bold">{dbCredentials?.database || 'bako'}</span> &bull; Tabel: <span className="font-bold">validdata2</span>
+                          Host: <span className="font-bold">{dbCredentials?.host || '10.10.140.19'}:{dbCredentials?.port || '3306'}</span> &bull; Tabel: <span className="font-bold">validdata2</span>
                         </div>
                       </div>
                     </div>
