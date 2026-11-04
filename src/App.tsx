@@ -1868,32 +1868,23 @@ export default function App() {
         setZ0(parseFloat(fittedZ0.toFixed(3)));
         setHarmonicResults(results);
 
-        // Chart Datum Calculations
+        // Chart Datum Calculations (Metode Standar GeoTide / Admiralty)
         if (!_isInsufficient) {
             const am2 = results.find(r => r.comp === 'M2')?.amp || 0;
             const as2 = results.find(r => r.comp === 'S2')?.amp || 0;
             const ak1 = results.find(r => r.comp === 'K1')?.amp || 0;
             const ao1 = results.find(r => r.comp === 'O1')?.amp || 0;
             
+            // Metode Standar GeoTide / Admiralty:
+            // MHWS = Z0 + (M2 + S2)
+            // MLWS = Z0 - (M2 + S2)
             let mhws = fittedZ0 + (am2 + as2);
             let mlws = fittedZ0 - (am2 + as2);
 
-            const d = am2 + as2;
-            if (d !== 0) {
-                const f = (ak1 + ao1) / d;
-                if (f <= 0.25) {
-                    mhws = fittedZ0 + (am2 + as2);
-                    mlws = fittedZ0 - (am2 + as2);
-                } else if (f <= 1.5) {
-                    mhws = fittedZ0 + (am2 + as2 + 0.5*(ak1 + ao1));
-                    mlws = fittedZ0 - (am2 + as2 + 0.5*(ak1 + ao1));
-                } else if (f <= 3.0) {
-                    mhws = fittedZ0 + (am2 + as2 + ak1 + ao1);
-                    mlws = fittedZ0 - (am2 + as2 + ak1 + ao1);
-                } else {
-                    mhws = fittedZ0 + (ak1 + ao1);
-                    mlws = fittedZ0 - (ak1 + ao1);
-                }
+            // Fallback hanya jika kedua komponen semi-diurnal M2 dan S2 bernilai 0 (kasus teoritis ekstrim diurnal murni tanpa M2/S2)
+            if ((am2 + as2) === 0 && (ak1 + ao1) > 0) {
+                mhws = fittedZ0 + (ak1 + ao1);
+                mlws = fittedZ0 - (ak1 + ao1);
             }
 
             // Perhitungan HAT dan LAT melalui simulasi prediksi siklus nodal astronomis 18,6 tahun
@@ -3023,7 +3014,7 @@ Aplikasi ini mengekstraksi komponen Tren ($T_t$) dari data harian yang telah dip
 ## 5. Chart Datums & Range (Elevasi Referensi Peta)
 Setelah analisis didapatkan, algoritma mensintesis datum elevasi untuk kebutuhan hidrografik.
 - **HAT / LAT (Highest / Lowest Astronomical Tide):** Nilai elevasi pasang tertinggi dan surut terendah astronomis yang diperoleh dengan mensimulasikan deret waktu prediksi pasang surut selama 18,6 tahun (siklus nodal pergerakan bidang orbit Bulan 18.613 tahun) dengan epok acuan 00:00:00 UTC pada tanggal 1 Januari pada tahun data yang diinput pengguna, berdasarkan konstituen harmonik hasil analisis.
-- **MHWS / MLWS (Mean High / Low Water Springs):** Rata-rata pasang dan surut tertinggi pada saat pasang purnama. Dihitung secara dinamis menggunakan bilangan Formzahl (F) untuk menyesuaikan tipe pasang surut: $Z_0 \\pm (M_2 + S_2)$ (ganda), $Z_0 \\pm (M_2 + S_2 + K_1 + O_1)$ (campuran condong ganda), $Z_0 \\pm (M_2 + K_1 + O_1)$ (campuran condong tunggal), atau $Z_0 \\pm (K_1 + O_1)$ (tunggal).
+- **MHWS / MLWS (Mean High / Low Water Springs):** Rata-rata pasang dan surut tertinggi pada saat pasang purnama (Springs). Menggunakan **Metode Standar GeoTide / Admiralty (IHO)**: $\text{MHWS} = Z_0 + (M_2 + S_2)$ dan $\text{MLWS} = Z_0 - (M_2 + S_2)$. Menghasilkan nilai elevasi presisi tinggi yang konsisten dan selaras persis dengan perangkat lunak GeoTide.
 - **MSL (Mean Sea Level):** Rata-rata Muka Air Laut, didapatkan secara iteratif ekuivalen dengan konstanta $Z_0$ di Least Squares Fitting.
 
 ---
@@ -3091,37 +3082,23 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
           const as2 = harmonicResults.find(r => r.comp === 'S2')?.amp || 0;
           const ak1 = harmonicResults.find(r => r.comp === 'K1')?.amp || 0;
           const ao1 = harmonicResults.find(r => r.comp === 'O1')?.amp || 0;
-          
           let tidalType = "Unknown";
-          let meanSpringTide = 2 * (am2 + as2);
-          let meanNeapTide = 2 * Math.abs(am2 - as2);
-          
           const d = am2 + as2;
           if (d !== 0) {
               const f = (ak1 + ao1) / d;
               if (f <= 0.25) {
                   tidalType = "Semi-diurnal (Pasang Surut Ganda)";
-                  meanSpringTide = datums.mhws - datums.mlws;
-                  meanNeapTide = 2 * Math.abs(am2 - as2);
-              }
-              else if (f <= 1.5) {
+              } else if (f <= 1.5) {
                   tidalType = "Mixed, mainly semi-diurnal (Campuran Condong Ganda)";
-                  meanSpringTide = datums.mhws - datums.mlws;
-                  meanNeapTide = 2 * Math.abs(am2 - as2);
-              }
-              else if (f <= 3.0) {
+              } else if (f <= 3.0) {
                   tidalType = "Mixed, mainly diurnal (Campuran Condong Tunggal)";
-                  meanSpringTide = datums.mhws - datums.mlws;
-                  meanNeapTide = 2 * Math.abs(am2 - (ak1 + ao1));
-              }
-              else {
+              } else {
                   tidalType = "Diurnal (Pasang Surut Tunggal)";
-                  meanSpringTide = datums.mhws - datums.mlws;
-                  meanNeapTide = 2 * Math.abs(ak1 - ao1);
               }
-          } else {
-              meanSpringTide = datums.mhws - datums.mlws;
           }
+
+          const meanSpringTide = datums.mhws - datums.mlws;
+          const meanNeapTide = 2 * Math.abs(am2 - as2);
 
           const maxAstroRange = datums.hat - datums.lat;
 
@@ -5137,7 +5114,7 @@ function DashboardView({ records, z0, trend, datums, title, availableSensors, se
                   <span className="block leading-none font-black text-3xl sm:text-4xl xl:text-[2.6rem] 2xl:text-5xl tracking-tight">{datums ? datums.mlws.toFixed(2) : '--'}</span>
                 </div>
               }
-              trend="High/Low Springs (m)"
+              trend="High/Low Springs (GeoTide Std)"
               valueClassName="w-full flex justify-center"
             />
           </div>
