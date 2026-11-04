@@ -168,7 +168,7 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
 
       if (queryOverride && typeof queryOverride === 'string' && queryOverride.trim()) {
         query = queryOverride.trim();
-      } else if (table === 'validdata' || table === 'validdata2') {
+      } else if (table === 'validdata' || table === 'validdata2' || table === 'data_vsat5') {
         // Syntax MySQL dinamis cepat menggunakan clustered B-Tree primary key recID
         const stCode = getStationCode(station);
         const startDigits = formatTo14Digits(startDate, false);
@@ -177,23 +177,6 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
         const endRecId = `${stCode}${endDigits}`;
 
         query = `select * FROM ${table} WHERE recID BETWEEN '${startRecId}' AND '${endRecId}' ORDER BY recID ASC`;
-      } else if (table === 'data_vsat5') {
-        const conditions: string[] = [];
-        if (station && station.trim() !== '') {
-          conditions.push(`\`StationID\` = ?`);
-          params.push(station);
-        }
-        if (startDate) {
-          conditions.push(`TimeStamp >= ?`);
-          params.push(startDate);
-        }
-        if (endDate) {
-          conditions.push(`TimeStamp <= ?`);
-          params.push(endDate);
-        }
-        if (conditions.length > 0) {
-          query += ` WHERE ${conditions.join(' AND ')}`;
-        }
       }
 
       console.log(`[DB Connect] Menjalankan query (${table}): ${query}`);

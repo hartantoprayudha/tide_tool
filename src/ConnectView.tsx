@@ -347,7 +347,7 @@ export default function ConnectView({
       }
 
       // Then fetch actual data
-      const queryOverride = (selectedTable === 'validdata' || selectedTable === 'validdata2') 
+      const queryOverride = (selectedTable === 'validdata' || selectedTable === 'validdata2' || selectedTable === 'data_vsat5') 
         ? currentValidDataQuery 
         : undefined;
 
@@ -944,8 +944,8 @@ export default function ConnectView({
               </div>
             </div>
 
-            {/* SQL Query Syntax Preview for validdata / validdata2 */}
-            {(selectedTable === 'validdata' || selectedTable === 'validdata2') && (
+            {/* SQL Query Syntax Preview for validdata / validdata2 / data_vsat5 */}
+            {(selectedTable === 'validdata' || selectedTable === 'validdata2' || selectedTable === 'data_vsat5') && (
               <div className="md:col-span-2 mt-1 p-4 bg-slate-900 rounded-xl border border-slate-800 text-slate-200 shadow-inner">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono mb-2 font-bold uppercase tracking-wider">
                   <div className="flex items-center gap-2">
