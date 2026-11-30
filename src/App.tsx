@@ -742,9 +742,11 @@ export default function App() {
 
   // Station Metadata
   const [showMetadataModal, setShowMetadataModal] = useState(false);
+  const stationIdRef = useRef("");
   const stationNameRef = useRef("");
   const stationLatRef = useRef("");
   const stationLonRef = useRef("");
+  const [stationId, setStationId] = useState("");
   const [stationLat, setStationLat] = useState("");
   const [stationLon, setStationLon] = useState("");
   const [stationAutoFilledToast, setStationAutoFilledToast] = useState<string | null>(null);
@@ -863,10 +865,13 @@ export default function App() {
   const [autoDiagnostics, setAutoDiagnostics] = useState<{ rayleighPassed: number, totalTested: number, snrPassed: number } | null>(null);
   const [chartTitle, setChartTitle] = useState("");
 
-  const handleSelectStation = (station: { id: string; name: string; lat: number | string; lon: number | string }) => {
+  const handleSelectStation = (station: { id: string; StationID?: string; name: string; lat: number | string; lon: number | string }) => {
+    const resolvedId = String(station.StationID || station.id || "").trim();
     const latStr = String(station.lat !== undefined && station.lat !== null ? station.lat : "");
     const lonStr = String(station.lon !== undefined && station.lon !== null ? station.lon : "");
     setChartTitle(station.name);
+    stationIdRef.current = resolvedId;
+    setStationId(resolvedId);
     stationNameRef.current = station.name;
     stationLatRef.current = latStr;
     stationLonRef.current = lonStr;
@@ -2509,6 +2514,36 @@ export default function App() {
           mergedData = mergedData.concat(res.data);
         });
 
+        // Detect StationID / StationId from imported CSV rows if available
+        let importedStationId = "";
+        for (const row of mergedData) {
+          if (!row) continue;
+          const rawId = row.StationID ?? row.StationId ?? row.stationId ?? row.station_id ?? row.Id_Sta ?? row.ID_STA;
+          if (rawId !== undefined && rawId !== null && String(rawId).trim() !== "") {
+            importedStationId = String(rawId).trim();
+            break;
+          }
+        }
+        if (importedStationId) {
+          const matchedStation = findStationByNameOrId(importedStationId);
+          const resolvedId = String(matchedStation?.StationID || matchedStation?.id || importedStationId).trim();
+          stationIdRef.current = resolvedId;
+          setStationId(resolvedId);
+          if (matchedStation) {
+            stationNameRef.current = matchedStation.name;
+            setChartTitle(matchedStation.name);
+            const latStr = String(matchedStation.lat ?? "");
+            const lonStr = String(matchedStation.lon ?? "");
+            stationLatRef.current = latStr;
+            stationLonRef.current = lonStr;
+            setStationLat(latStr);
+            setStationLon(lonStr);
+          }
+        } else {
+          stationIdRef.current = "";
+          setStationId("");
+        }
+
         const fields = results[0].meta.fields || [];
         const detectedSensors = fields.filter((f:string) => {
            const lowerF = f.toLowerCase();
@@ -3219,6 +3254,8 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                     const val = e.target.value;
                     setChartTitle(val);
                     stationNameRef.current = val;
+                    stationIdRef.current = "";
+                    setStationId("");
                     setShowTitleSuggestions(true);
                     setSelectedTitleSuggestionIndex(-1);
                   }}
@@ -3544,13 +3581,21 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                       runAnalysis(data, selectedSensorName || columns[0] || "", verticalOffset, timeOffset, modifiers, isDeTiding, combinationSettings, interpolationSettings, false, initialFilterWindow);
                       setActiveTab('dashboard');
                   }} 
-                  onStationMetaLoaded={(name, lat, lon) => {
-                      stationNameRef.current = name;
-                      if (name) setChartTitle(name);
-                      stationLatRef.current = lat;
-                      stationLonRef.current = lon;
-                      setStationLat(lat);
-                      setStationLon(lon);
+                  onStationMetaLoaded={(name, lat, lon, stId) => {
+                      if (name) {
+                        stationNameRef.current = name;
+                        setChartTitle(name);
+                      }
+                      const matched = stId ? findStationByNameOrId(stId) : (name ? findStationByNameOrId(name) : undefined);
+                      const resolvedId = String(stId || matched?.StationID || matched?.id || "").trim();
+                      stationIdRef.current = resolvedId;
+                      setStationId(resolvedId);
+                      const resolvedLat = lat || (matched?.lat !== undefined ? String(matched.lat) : "");
+                      const resolvedLon = lon || (matched?.lon !== undefined ? String(matched.lon) : "");
+                      stationLatRef.current = resolvedLat;
+                      stationLonRef.current = resolvedLon;
+                      setStationLat(resolvedLat);
+                      setStationLon(resolvedLon);
                   }}
                 />
             )}
@@ -3560,7 +3605,8 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                     z0={z0} 
                     trend={linearTrend} 
                     datums={datums} 
-                    title={chartTitle} 
+                    title={chartTitle}
+                    stationId={stationId}
                     availableSensors={availableSensors}
                     selectedSensor={selectedSensor}
                     onNavigateToConnect={() => setActiveTab('connect')}
@@ -3752,6 +3798,8 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                                       const val = e.target.value;
                                       stationNameRef.current = val;
                                       setChartTitle(val);
+                                      stationIdRef.current = "";
+                                      setStationId("");
                                       setShowModalTitleSuggestions(true);
                                       setSelectedModalSuggestionIndex(-1);
                                   }}
@@ -3877,6 +3925,24 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                           <button onClick={() => {
                               if (stationNameRef.current) {
                                   setChartTitle(stationNameRef.current);
+                                  if (!stationIdRef.current) {
+                                      const matched = findStationByNameOrId(stationNameRef.current);
+                                      if (matched) {
+                                          const resolvedId = String(matched.StationID || matched.id || "").trim();
+                                          stationIdRef.current = resolvedId;
+                                          setStationId(resolvedId);
+                                          if (!stationLatRef.current && matched.lat !== undefined) {
+                                              const latStr = String(matched.lat);
+                                              stationLatRef.current = latStr;
+                                              setStationLat(latStr);
+                                          }
+                                          if (!stationLonRef.current && matched.lon !== undefined) {
+                                              const lonStr = String(matched.lon);
+                                              stationLonRef.current = lonStr;
+                                              setStationLon(lonStr);
+                                          }
+                                      }
+                                  }
                               }
                               setShowMetadataModal(false);
                           }} className="px-6 py-2 bg-[#0284c7] hover:bg-sky-700 text-white text-sm font-bold rounded-xl shadow-sm transition-colors">
@@ -4161,7 +4227,7 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
 
 // --- SUB-VIEWS ---
 
-function DashboardView({ records, z0, trend, datums, title, availableSensors, selectedSensor, onSelectSensor, onNavigateToValidate, onNavigateToConnect, rawData, validCache, runAnalysis, setRecords, visibleSensors, setVisibleSensors, modifiers, setModifiers, verticalOffset, setVerticalOffset, timeOffset, setTimeOffset, onReset, isDeTiding, setIsDeTiding, combinationSettings, setCombinationSettings, setShowCombinationModal, interpolationSettings, setInterpolationSettings, runInterpolation }: any) {
+function DashboardView({ records, z0, trend, datums, title, stationId, availableSensors, selectedSensor, onSelectSensor, onNavigateToValidate, onNavigateToConnect, rawData, validCache, runAnalysis, setRecords, visibleSensors, setVisibleSensors, modifiers, setModifiers, verticalOffset, setVerticalOffset, timeOffset, setTimeOffset, onReset, isDeTiding, setIsDeTiding, combinationSettings, setCombinationSettings, setShowCombinationModal, interpolationSettings, setInterpolationSettings, runInterpolation }: any) {
   const [isControlsOpen, setIsControlsOpen] = useState(true);
   const [isExporting, setIsExporting] = useState(false);
   const chartRef = useRef<HTMLDivElement>(null);
@@ -4329,8 +4395,26 @@ function DashboardView({ records, z0, trend, datums, title, availableSensors, se
     }
   };
 
+  const resolveDefaultStationId = () => {
+    const sanitizeId = (val: string) => val.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 10);
+    if (stationId && String(stationId).trim()) {
+      const cleaned = sanitizeId(String(stationId).trim());
+      if (cleaned) return cleaned;
+    }
+    if (title && String(title).trim()) {
+      const matched = findStationByNameOrId(String(title).trim());
+      if (matched && (matched.StationID || matched.id)) {
+        const cleaned = sanitizeId(String(matched.StationID || matched.id).trim());
+        if (cleaned) return cleaned;
+      }
+      const cleanedTitle = sanitizeId(String(title).trim());
+      if (cleanedTitle) return cleanedTitle;
+    }
+    return 'STA01';
+  };
+
   const handleOpenDbExportModal = () => {
-    setDbStationId((title || 'STA01').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 10) || 'STA01');
+    setDbStationId(resolveDefaultStationId());
     if (records.length > 0) {
       if (!dbExportStart) {
         const d1 = records[0].timestamp;
@@ -4451,7 +4535,7 @@ function DashboardView({ records, z0, trend, datums, title, availableSensors, se
     const combKey = selectedCombinedKeys[0] || null;
     const interpKey = selectedInterpolatedKeys[0] || null;
 
-    const stId = (dbStationId || title || 'STA01').slice(0, 10).replace(/'/g, "''");
+    const stId = (dbStationId || resolveDefaultStationId()).slice(0, 10).replace(/'/g, "''");
     const sourceStr = (dbSource || 'TideTool').slice(0, 20).replace(/'/g, "''");
     const operatorStr = (dbOperator || 'BIG').slice(0, 20).replace(/'/g, "''");
     const remarkStr = (dbRemark || `Exported from Tide Tools on ${formatUTC(new Date(), 'yyyy-MM-dd HH:mm:ss')}`).replace(/'/g, "''");
@@ -4474,7 +4558,7 @@ function DashboardView({ records, z0, trend, datums, title, availableSensors, se
         const d = r.timestamp;
         const pad = (n: number) => n.toString().padStart(2, '0');
         const dtStr = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
-        const recId = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCHMinutes())}${pad(d.getUTCSeconds())}`;
+        const recId = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
 
         const combVal = combKey ? getDbRecordVal(r, globalIdx, combKey) : null;
         const interpVal = interpKey ? getDbRecordVal(r, globalIdx, interpKey) : null;
@@ -4523,7 +4607,7 @@ function DashboardView({ records, z0, trend, datums, title, availableSensors, se
     const combKey = selectedCombinedKeys[0] || null;
     const interpKey = selectedInterpolatedKeys[0] || null;
 
-    const stId = (dbStationId || title || 'STA01').slice(0, 10).replace(/'/g, "''");
+    const stId = (dbStationId || resolveDefaultStationId()).slice(0, 10).replace(/'/g, "''");
     const sourceStr = (dbSource || 'TideTool').slice(0, 20).replace(/'/g, "''");
     const operatorStr = (dbOperator || 'BIG').slice(0, 20).replace(/'/g, "''");
     const remarkStr = (dbRemark || `Exported from Tide Tools on ${formatUTC(new Date(), 'yyyy-MM-dd HH:mm:ss')}`).replace(/'/g, "''");

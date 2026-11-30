@@ -46,7 +46,7 @@ export default function ConnectView({
   onConnectionChange
 }: { 
   onDataLoaded: (data: any[], selectedSensorName?: string) => void, 
-  onStationMetaLoaded: (name: string, lat: string, lon: string) => void,
+  onStationMetaLoaded: (name: string, lat: string, lon: string, stationId?: string) => void,
   onConnectionChange?: (isConnected: boolean, creds: { host: string, port: string, user: string, database: string, password?: string }) => void
 }) {
   const [host, setHost] = useState('10.10.140.19');
@@ -430,15 +430,28 @@ export default function ConnectView({
             return tsA < tsB ? -1 : (tsA > tsB ? 1 : 0);
         });
 
-        // Call station meta loader if we found a station ID and mapping
-        if (stationIdFound) {
-            if (stationMap[stationIdFound]) {
-                const st = stationMap[stationIdFound];
-                onStationMetaLoaded(st.StationName || stationIdFound, (st.Latitude || "").toString(), (st.Longitude || "").toString());
+        // Call station meta loader if we found a station ID (from rows or active filter)
+        const resolvedStationId = String(stationIdFound || stationQuery || "").trim();
+        if (resolvedStationId) {
+            if (stationMap[resolvedStationId]) {
+                const st = stationMap[resolvedStationId];
+                onStationMetaLoaded(
+                    st.StationName || resolvedStationId,
+                    (st.Latitude || "").toString(),
+                    (st.Longitude || "").toString(),
+                    String(st.StationID || st.StationId || st.id || resolvedStationId).trim()
+                );
             } else {
-                const found = findStationByNameOrId(stationIdFound);
+                const found = findStationByNameOrId(resolvedStationId);
                 if (found) {
-                    onStationMetaLoaded(found.name, found.lat.toString(), found.lon.toString());
+                    onStationMetaLoaded(
+                        found.name,
+                        found.lat.toString(),
+                        found.lon.toString(),
+                        String(found.StationID || found.id || resolvedStationId).trim()
+                    );
+                } else {
+                    onStationMetaLoaded("", "", "", resolvedStationId);
                 }
             }
         }
@@ -826,9 +839,9 @@ export default function ConnectView({
   setStationSearch(""); 
   const found = findStationByNameOrId(st.id) || findStationByNameOrId(st.name);
   if (found) {
-    onStationMetaLoaded(found.name, found.lat.toString(), found.lon.toString());
+    onStationMetaLoaded(found.name, found.lat.toString(), found.lon.toString(), found.StationID || found.id || st.id);
   } else {
-    onStationMetaLoaded(st.name, "", "");
+    onStationMetaLoaded(st.name, "", "", st.id);
   }
 }}
                        >
