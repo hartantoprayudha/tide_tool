@@ -4746,39 +4746,53 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
         return;
       }
 
-      const res = await fetch('/api/db/export-validdata2', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          host: creds.host || '10.10.140.19',
-          port: creds.port || '3306',
-          user: creds.user || 'root',
-          password: creds.password || 'r00t',
-          database: creds.database || 'bako',
-          autoCreateTable: true,
-          sqlStatements: sqlStatements
-        })
-      });
+      const batchSize = 20;
+      for (let i = 0; i < sqlStatements.length; i += batchSize) {
+        const batch = sqlStatements.slice(i, i + batchSize);
+        const res = await fetch('/api/db/export-validdata2', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            host: creds.host || '10.10.140.19',
+            port: creds.port || '3306',
+            user: creds.user || 'root',
+            password: creds.password ?? '',
+            database: creds.database || 'bako',
+            autoCreateTable: i === 0,
+            sqlStatements: batch
+          })
+        });
 
-      const data = await res.json();
-      if (data.success) {
-        let totalCount = records.length;
-        if (dbExportStart || dbExportEnd) {
-          let filtered = records;
-          if (dbExportStart) {
-            const sMs = new Date(dbExportStart + 'Z').getTime();
-            filtered = filtered.filter((r: any) => r.timestamp.getTime() >= sMs);
-          }
-          if (dbExportEnd) {
-            const eMs = new Date(dbExportEnd + 'Z').getTime();
-            filtered = filtered.filter((r: any) => r.timestamp.getTime() <= eMs);
-          }
-          totalCount = filtered.length;
+        const rawText = await res.text();
+        let data: any;
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          throw new Error(
+            `Server mengembalikan respons non-JSON (HTTP ${res.status}). Pastikan server backend Node/Express aktif pada port yang benar (jalankan 'npm run dev' atau 'npm start').`
+          );
         }
-        setDirectExportSuccess(`Berhasil mengekspor ${totalCount.toLocaleString()} baris data ke tabel validdata2 dalam database ${creds.database || 'bako'} (Server: ${creds.host || '10.10.140.19'})!`);
-      } else {
-        setDirectExportError(data.error || 'Gagal mengekspor data ke database MySQL.');
+
+        if (!res.ok || !data.success) {
+          setDirectExportError(data?.error || `Gagal mengekspor data ke database MySQL (HTTP ${res.status}).`);
+          return;
+        }
       }
+
+      let totalCount = records.length;
+      if (dbExportStart || dbExportEnd) {
+        let filtered = records;
+        if (dbExportStart) {
+          const sMs = new Date(dbExportStart + 'Z').getTime();
+          filtered = filtered.filter((r: any) => r.timestamp.getTime() >= sMs);
+        }
+        if (dbExportEnd) {
+          const eMs = new Date(dbExportEnd + 'Z').getTime();
+          filtered = filtered.filter((r: any) => r.timestamp.getTime() <= eMs);
+        }
+        totalCount = filtered.length;
+      }
+      setDirectExportSuccess(`Berhasil mengekspor ${totalCount.toLocaleString()} baris data ke tabel validdata2 dalam database ${creds.database || 'bako'} (Server: ${creds.host || '10.10.140.19'})!`);
     } catch (err: any) {
       setDirectExportError(err.message || 'Terjadi kesalahan jaringan atau server saat mengekspor ke database.');
     } finally {

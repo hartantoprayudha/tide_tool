@@ -61,7 +61,8 @@ async function startServer() {
   const PORT = 3000;
 
   app.use(cors());
-  app.use(express.json());
+  app.use(express.json({ limit: '50mb' }));
+  app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
   // API POST route to test database connection
   app.post("/api/db/test", async (req, res) => {
@@ -382,8 +383,8 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
       connection = await mysql.createConnection({
         host,
         port: parseInt(port, 10) || 3306,
-        user,
-        password,
+        user: user || 'root',
+        password: password ?? '',
         database: database || 'bako',
         connectTimeout: 8000,
         multipleStatements: true,
@@ -478,6 +479,23 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
       console.error("BMKG inatews fetch error:", error);
       res.status(500).json({ success: false, error: error.message });
     }
+  });
+
+  // Ensure unknown /api/* routes and /api/* middleware errors always return JSON (never HTML)
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ success: false, error: "API endpoint tidak ditemukan." });
+  });
+
+  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (req.path.startsWith("/api")) {
+      const status = err?.status || err?.statusCode || 500;
+      const message =
+        err?.type === "entity.too.large"
+          ? "Ukuran data ekspor terlalu besar untuk satu permintaan. Silakan perkecil rentang waktu atau perbarui halaman."
+          : err?.message || "Terjadi kesalahan pada server API.";
+      return res.status(status).json({ success: false, error: message, code: err?.code || err?.type });
+    }
+    return next(err);
   });
 
   // Vite middleware for development
