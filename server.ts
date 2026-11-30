@@ -315,23 +315,44 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
         dateStrings: true
       });
 
-      const targetTable = table || 'validdata2';
-      await connection.query(`
-        CREATE TABLE IF NOT EXISTS \`${targetTable}\` (
-          \`RecId\` bigint(20) NOT NULL AUTO_INCREMENT,
-          \`StationId\` varchar(10) NOT NULL,
-          \`TimeStamp\` datetime NOT NULL,
-          \`combination\` float DEFAULT NULL,
-          \`Interpolation\` float NOT NULL,
-          \`Sensor1\` float DEFAULT NULL,
-          \`Sensor2\` float DEFAULT NULL,
-          \`Sensor3\` float DEFAULT NULL,
-          \`Source\` varchar(20) DEFAULT NULL,
-          \`Operator\` varchar(20) DEFAULT NULL,
-          \`Remark\` text,
-          PRIMARY KEY (\`RecId\`)
-        ) ENGINE=MyISAM DEFAULT CHARSET=latin1;
-      `);
+      const targetTable = (table && /^[a-zA-Z0-9_]+$/.test(table)) ? table : 'validdata2';
+      if (targetTable === 'validdata') {
+        await connection.query(`
+          CREATE TABLE IF NOT EXISTS \`validdata\` (
+            \`recID\` bigint(20) NOT NULL,
+            \`StationID\` varchar(10) NOT NULL,
+            \`TimeStamp\` datetime NOT NULL,
+            \`Sensor1\` double DEFAULT NULL,
+            \`Sensor2\` double DEFAULT NULL,
+            \`Sensor3\` double DEFAULT NULL,
+            \`Intp\` double DEFAULT NULL,
+            \`combination\` double DEFAULT NULL,
+            \`Prediction\` double DEFAULT NULL,
+            \`CreateData\` datetime DEFAULT NULL,
+            \`CreateBy\` varchar(20) DEFAULT NULL,
+            \`Last_Update\` datetime DEFAULT NULL,
+            \`UpdateBy\` varchar(20) DEFAULT NULL,
+            PRIMARY KEY (\`recID\`)
+          ) ENGINE=MyISAM DEFAULT CHARSET=latin1;
+        `);
+      } else {
+        await connection.query(`
+          CREATE TABLE IF NOT EXISTS \`${targetTable}\` (
+            \`RecId\` bigint(20) NOT NULL AUTO_INCREMENT,
+            \`StationId\` varchar(10) NOT NULL,
+            \`TimeStamp\` datetime NOT NULL,
+            \`combination\` float DEFAULT NULL,
+            \`Interpolation\` float NOT NULL,
+            \`Sensor1\` float DEFAULT NULL,
+            \`Sensor2\` float DEFAULT NULL,
+            \`Sensor3\` float DEFAULT NULL,
+            \`Source\` varchar(20) DEFAULT NULL,
+            \`Operator\` varchar(20) DEFAULT NULL,
+            \`Remark\` text,
+            PRIMARY KEY (\`RecId\`)
+          ) ENGINE=MyISAM DEFAULT CHARSET=latin1;
+        `);
+      }
 
       res.json({ 
         success: true, 
@@ -375,9 +396,40 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
     }
   });
 
-  // API POST route to directly export dataset to validdata2 table
+  // API POST route to inspect table columns (DESCRIBE)
+  app.post("/api/db/describe", async (req, res) => {
+    const { host, port, user, password, database, table } = req.body;
+    const targetTable = (table && /^[a-zA-Z0-9_]+$/.test(table)) ? table : 'validdata';
+    let connection;
+    try {
+      connection = await mysql.createConnection({
+        host,
+        port: parseInt(port, 10) || 3306,
+        user: user || 'root',
+        password: password ?? '',
+        database: database || 'bako',
+        connectTimeout: 5000,
+        dateStrings: true
+      });
+      const [rows]: any = await connection.query(`DESCRIBE \`${targetTable}\``);
+      res.json({ success: true, exists: true, table: targetTable, columns: rows });
+    } catch (error: any) {
+      if (error.code === 'ER_NO_SUCH_TABLE') {
+        return res.json({ success: true, exists: false, table: targetTable, columns: [] });
+      }
+      const errMsg = formatDbErrorMessage(error, host, port);
+      res.json({ success: false, error: errMsg, code: error.code });
+    } finally {
+      if (connection) {
+        await connection.end();
+      }
+    }
+  });
+
+  // API POST route to directly export dataset to validdata or validdata2 table
   app.post("/api/db/export-validdata2", async (req, res) => {
-    const { host, port, user, password, database, sqlStatements, autoCreateTable } = req.body;
+    const { host, port, user, password, database, sqlStatements, autoCreateTable, targetTable } = req.body;
+    const safeTable = targetTable === 'validdata' ? 'validdata' : 'validdata2';
     let connection;
     try {
       connection = await mysql.createConnection({
@@ -392,22 +444,43 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
       });
 
       if (autoCreateTable) {
-        await connection.query(`
-          CREATE TABLE IF NOT EXISTS \`validdata2\` (
-            \`RecId\` bigint(20) NOT NULL,
-            \`StationId\` varchar(10) NOT NULL,
-            \`TimeStamp\` datetime NOT NULL,
-            \`combination\` float DEFAULT NULL,
-            \`Interpolation\` float NOT NULL,
-            \`Sensor1\` float DEFAULT NULL,
-            \`Sensor2\` float DEFAULT NULL,
-            \`Sensor3\` float DEFAULT NULL,
-            \`Source\` varchar(20) DEFAULT NULL,
-            \`Operator\` varchar(20) DEFAULT NULL,
-            \`Remark\` text,
-            PRIMARY KEY (\`RecId\`)
-          ) ENGINE=MyISAM DEFAULT CHARSET=latin1;
-        `);
+        if (safeTable === 'validdata') {
+          await connection.query(`
+            CREATE TABLE IF NOT EXISTS \`validdata\` (
+              \`recID\` bigint(20) NOT NULL,
+              \`StationID\` varchar(10) NOT NULL,
+              \`TimeStamp\` datetime NOT NULL,
+              \`Sensor1\` double DEFAULT NULL,
+              \`Sensor2\` double DEFAULT NULL,
+              \`Sensor3\` double DEFAULT NULL,
+              \`Intp\` double DEFAULT NULL,
+              \`combination\` double DEFAULT NULL,
+              \`Prediction\` double DEFAULT NULL,
+              \`CreateData\` datetime DEFAULT NULL,
+              \`CreateBy\` varchar(20) DEFAULT NULL,
+              \`Last_Update\` datetime DEFAULT NULL,
+              \`UpdateBy\` varchar(20) DEFAULT NULL,
+              PRIMARY KEY (\`recID\`)
+            ) ENGINE=MyISAM DEFAULT CHARSET=latin1;
+          `);
+        } else {
+          await connection.query(`
+            CREATE TABLE IF NOT EXISTS \`validdata2\` (
+              \`RecId\` bigint(20) NOT NULL,
+              \`StationId\` varchar(10) NOT NULL,
+              \`TimeStamp\` datetime NOT NULL,
+              \`combination\` float DEFAULT NULL,
+              \`Interpolation\` float NOT NULL,
+              \`Sensor1\` float DEFAULT NULL,
+              \`Sensor2\` float DEFAULT NULL,
+              \`Sensor3\` float DEFAULT NULL,
+              \`Source\` varchar(20) DEFAULT NULL,
+              \`Operator\` varchar(20) DEFAULT NULL,
+              \`Remark\` text,
+              PRIMARY KEY (\`RecId\`)
+            ) ENGINE=MyISAM DEFAULT CHARSET=latin1;
+          `);
+        }
       }
 
       let executedCount = 0;
@@ -423,7 +496,7 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
         executedCount++;
       }
 
-      res.json({ success: true, message: `Data berhasil diekspor langsung ke tabel validdata2 dalam database ${database || 'bako'}.`, executedStatements: executedCount });
+      res.json({ success: true, message: `Data berhasil diekspor langsung ke tabel ${safeTable} dalam database ${database || 'bako'}.`, executedStatements: executedCount, targetTable: safeTable });
     } catch (error: any) {
       console.error("Export to validdata2 error:", error);
       let errMsg = error.message;

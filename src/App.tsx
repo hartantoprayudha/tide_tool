@@ -4337,8 +4337,15 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
   const [dragAction, setDragAction] = useState<'zoom' | 'delete' | 'pan'>('zoom');
   const [showDifferences, setShowDifferences] = useState<boolean>(false);
 
-  // Database Export to validdata2 State
+  // Database Export to validdata / validdata2 State
   const [showDbExportModal, setShowDbExportModal] = useState(false);
+  const [dbTargetTable, setDbTargetTable] = useState<'validdata2' | 'validdata'>('validdata2');
+  const [liveTableSchema, setLiveTableSchema] = useState<{
+    table: string;
+    exists: boolean;
+    columns: Array<{ Field: string; Type: string; Null: string; Key: string; Default: any; Extra: string }>;
+  } | null>(null);
+  const [isLoadingSchema, setIsLoadingSchema] = useState(false);
   const [dbExportSelections, setDbExportSelections] = useState<Record<string, boolean>>({});
   const [dbStationId, setDbStationId] = useState<string>('');
   const [dbOperator, setDbOperator] = useState<string>('BIG');
@@ -4358,12 +4365,50 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
   const [directExportSuccess, setDirectExportSuccess] = useState<string | null>(null);
   const [directExportError, setDirectExportError] = useState<string | null>(null);
 
-  const checkDbConnectionStatus = async (showLoading = false) => {
+  const getSavedDbCredentials = () => {
     const saved = localStorage.getItem('tide_db_credentials');
     let creds = { host: '10.10.140.19', port: '3306', user: 'root', password: 'r00t', database: 'bako' };
     if (saved) {
       try { creds = { ...creds, ...JSON.parse(saved) }; } catch (e) {}
     }
+    return creds;
+  };
+
+  const fetchTargetTableSchema = async (tableName: 'validdata' | 'validdata2', credsOverride?: any) => {
+    const creds = credsOverride || dbCredentials || getSavedDbCredentials();
+    setIsLoadingSchema(true);
+    try {
+      const res = await fetch('/api/db/describe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          host: creds.host,
+          port: creds.port,
+          user: creds.user,
+          password: creds.password ?? '',
+          database: creds.database,
+          table: tableName
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
+        setLiveTableSchema({
+          table: data.table || tableName,
+          exists: !!data.exists,
+          columns: Array.isArray(data.columns) ? data.columns : []
+        });
+      } else {
+        setLiveTableSchema(null);
+      }
+    } catch {
+      setLiveTableSchema(null);
+    } finally {
+      setIsLoadingSchema(false);
+    }
+  };
+
+  const checkDbConnectionStatus = async (showLoading = false, targetTableToDescribe?: 'validdata' | 'validdata2') => {
+    const creds = getSavedDbCredentials();
     setDbCredentials(creds);
     if (showLoading) setIsCheckingDbConn(true);
     try {
@@ -4382,13 +4427,16 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
       if (data.success) {
         setIsDbConnected(true);
         localStorage.setItem('tide_db_connected', 'true');
+        fetchTargetTableSchema(targetTableToDescribe || dbTargetTable, creds);
         return true;
       } else {
         setIsDbConnected(false);
+        setLiveTableSchema(null);
         return false;
       }
     } catch (e) {
       setIsDbConnected(false);
+      setLiveTableSchema(null);
       return false;
     } finally {
       if (showLoading) setIsCheckingDbConn(false);
@@ -4431,7 +4479,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
     setDirectExportSuccess(null);
     setDirectExportError(null);
     setShowDbExportModal(true);
-    checkDbConnectionStatus(false);
+    checkDbConnectionStatus(false, dbTargetTable);
   };
 
   const selectedSensorKeys = useMemo(() => {
@@ -4488,7 +4536,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
           prev[k] && availableSensors.some((s: string) => `${s} (Interpolated)` === k)
         ).length;
         if (currentCount >= 1) {
-          setDbValidationMsg('Maksimal 1 data Interpolated yang dapat dipilih (dimapping ke kolom Interpolation).');
+          setDbValidationMsg(`Maksimal 1 data Interpolated yang dapat dipilih (dimapping ke kolom ${dbTargetTable === 'validdata' ? 'Intp' : 'Interpolation'}).`);
           return prev;
         }
       }
@@ -4516,6 +4564,171 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
     return r.allSamples?.[k];
   };
 
+  const extractStationNumericCode = (st: string) => {
+    if (!st || !st.trim()) return '20';
+    const trimmed = st.trim();
+    const stainfoMatch = trimmed.match(/^0*(\d{1,4})[A-Za-z]/);
+    if (stainfoMatch && stainfoMatch[1]) {
+      return String(parseInt(stainfoMatch[1], 10));
+    }
+    if (/^\d+$/.test(trimmed)) {
+      return String(parseInt(trimmed, 10));
+    }
+    const digitsMatch = trimmed.match(/\d+/);
+    if (digitsMatch) {
+      return String(parseInt(digitsMatch[0], 10));
+    }
+    return '0';
+  };
+
+  const getActiveValidDataSchemaColumns = () => {
+    if (
+      dbTargetTable === 'validdata' &&
+      liveTableSchema &&
+      liveTableSchema.table === 'validdata' &&
+      liveTableSchema.exists &&
+      liveTableSchema.columns.length > 0
+    ) {
+      return liveTableSchema.columns;
+    }
+    if (dbTargetTable === 'validdata') {
+      return [
+        { Field: 'recID', Type: 'bigint(20)', Null: 'NO', Key: 'PRI', Default: null, Extra: '' },
+        { Field: 'StationID', Type: 'varchar(10)', Null: 'NO', Key: '', Default: null, Extra: '' },
+        { Field: 'TimeStamp', Type: 'datetime', Null: 'NO', Key: '', Default: null, Extra: '' },
+        { Field: 'Sensor1', Type: 'double', Null: 'YES', Key: '', Default: null, Extra: '' },
+        { Field: 'Sensor2', Type: 'double', Null: 'YES', Key: '', Default: null, Extra: '' },
+        { Field: 'Sensor3', Type: 'double', Null: 'YES', Key: '', Default: null, Extra: '' },
+        { Field: 'Intp', Type: 'double', Null: 'YES', Key: '', Default: null, Extra: '' },
+        { Field: 'combination', Type: 'double', Null: 'YES', Key: '', Default: null, Extra: '' },
+        { Field: 'Prediction', Type: 'double', Null: 'YES', Key: '', Default: null, Extra: '' },
+        { Field: 'CreateData', Type: 'datetime', Null: 'YES', Key: '', Default: null, Extra: '' },
+        { Field: 'CreateBy', Type: 'varchar(20)', Null: 'YES', Key: '', Default: null, Extra: '' },
+        { Field: 'Last_Update', Type: 'datetime', Null: 'YES', Key: '', Default: null, Extra: '' },
+        { Field: 'UpdateBy', Type: 'varchar(20)', Null: 'YES', Key: '', Default: null, Extra: '' }
+      ];
+    }
+    return [
+      { Field: 'RecId', Type: 'bigint(20)', Null: 'NO', Key: 'PRI', Default: null, Extra: '' },
+      { Field: 'StationId', Type: 'varchar(10)', Null: 'NO', Key: '', Default: null, Extra: '' },
+      { Field: 'TimeStamp', Type: 'datetime', Null: 'NO', Key: '', Default: null, Extra: '' },
+      { Field: 'combination', Type: 'float', Null: 'YES', Key: '', Default: null, Extra: '' },
+      { Field: 'Interpolation', Type: 'float', Null: 'NO', Key: '', Default: null, Extra: '' },
+      { Field: 'Sensor1', Type: 'float', Null: 'YES', Key: '', Default: null, Extra: '' },
+      { Field: 'Sensor2', Type: 'float', Null: 'YES', Key: '', Default: null, Extra: '' },
+      { Field: 'Sensor3', Type: 'float', Null: 'YES', Key: '', Default: null, Extra: '' },
+      { Field: 'Source', Type: 'varchar(20)', Null: 'YES', Key: '', Default: null, Extra: '' },
+      { Field: 'Operator', Type: 'varchar(20)', Null: 'YES', Key: '', Default: null, Extra: '' },
+      { Field: 'Remark', Type: 'text', Null: 'YES', Key: '', Default: null, Extra: '' }
+    ];
+  };
+
+  const buildRowSqlForTable = (
+    r: any,
+    globalIdx: number,
+    cols: Array<{ Field: string; Type: string; Null: string; Key: string; Default: any; Extra: string }>,
+    stId: string,
+    stCode: string,
+    nowUtcStr: string,
+    sourceStr: string,
+    operatorStr: string,
+    remarkStr: string,
+    s1Key: string | null,
+    s2Key: string | null,
+    s3Key: string | null,
+    combKey: string | null,
+    interpKey: string | null
+  ) => {
+    const formatFloatSql = (val: any) => {
+      if (typeof val !== 'number' || isNaN(val) || val === 999 || val === -999) return 'NULL';
+      return Number(val.toFixed(3)).toString();
+    };
+
+    const d = r.timestamp;
+    const pad = (n: number) => n.toString().padStart(2, '0');
+    const dtStr = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+    const ts14 = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
+    const recIdVal = dbTargetTable === 'validdata' ? `${stCode}${ts14}` : ts14;
+
+    const combVal = combKey ? getDbRecordVal(r, globalIdx, combKey) : null;
+    const interpVal = interpKey ? getDbRecordVal(r, globalIdx, interpKey) : null;
+    const s1Val = s1Key ? getDbRecordVal(r, globalIdx, s1Key) : null;
+    const s2Val = s2Key ? getDbRecordVal(r, globalIdx, s2Key) : null;
+    const s3Val = s3Key ? getDbRecordVal(r, globalIdx, s3Key) : null;
+    const predVal = typeof r.predictedLevel === 'number' && !isNaN(r.predictedLevel) ? r.predictedLevel : null;
+
+    const isNumericType = (t: string) => /int|float|double|decimal|numeric/i.test(t || '');
+    const isStringType = (t: string) => /char|text|enum|set/i.test(t || '');
+
+    return `(${cols.map((col) => {
+      const lower = col.Field.toLowerCase();
+      if (lower === 'recid') {
+        return isStringType(col.Type) ? `'${recIdVal}'` : recIdVal;
+      }
+      if (lower === 'stationid') {
+        return `'${stId}'`;
+      }
+      if (lower === 'timestamp') {
+        return `'${dtStr}'`;
+      }
+      if (lower === 'combination') {
+        const cSql = formatFloatSql(combVal);
+        return cSql === 'NULL' && col.Null === 'NO' ? '0' : cSql;
+      }
+      if (lower === 'interpolation' || lower === 'intp') {
+        const iSql = formatFloatSql(interpVal);
+        if (iSql === 'NULL') {
+          return col.Null === 'NO' ? '0' : 'NULL';
+        }
+        return iSql;
+      }
+      if (lower === 'sensor1') {
+        const v = formatFloatSql(s1Val);
+        return v === 'NULL' && col.Null === 'NO' ? '0' : v;
+      }
+      if (lower === 'sensor2') {
+        const v = formatFloatSql(s2Val);
+        return v === 'NULL' && col.Null === 'NO' ? '0' : v;
+      }
+      if (lower === 'sensor3') {
+        const v = formatFloatSql(s3Val);
+        return v === 'NULL' && col.Null === 'NO' ? '0' : v;
+      }
+      if (lower === 'prediction') {
+        const v = formatFloatSql(predVal);
+        return v === 'NULL' && col.Null === 'NO' ? '0' : v;
+      }
+      if (lower === 'createdata' || lower === 'createdate' || lower === 'last_update' || lower === 'lastupdate') {
+        return `'${nowUtcStr}'`;
+      }
+      if (lower === 'createby' || lower === 'updateby' || lower === 'operator') {
+        return `'${operatorStr}'`;
+      }
+      if (lower === 'source') {
+        return `'${sourceStr}'`;
+      }
+      if (lower === 'remark') {
+        return `'${remarkStr}'`;
+      }
+      // Match dynamic sensor columns if live DESCRIBE validdata uses custom names (e.g., RAD, PRS, ENC)
+      const matchedSelectedSensor = selectedSensorKeys.find((sk) => {
+        const cleanSk = sk.replace(' (Valid)', '').trim().toLowerCase();
+        return cleanSk === lower;
+      });
+      if (matchedSelectedSensor) {
+        const v = formatFloatSql(getDbRecordVal(r, globalIdx, matchedSelectedSensor));
+        return v === 'NULL' && col.Null === 'NO' ? '0' : v;
+      }
+      if (col.Default !== null && col.Default !== undefined) {
+        return isNumericType(col.Type) ? String(col.Default) : `'${String(col.Default).replace(/'/g, "''")}'`;
+      }
+      if (col.Null === 'NO') {
+        return isNumericType(col.Type) ? '0' : "''";
+      }
+      return 'NULL';
+    }).join(', ')})`;
+  };
+
   const generateValidData2SqlStatements = () => {
     if (!records.length) return [];
     
@@ -4536,16 +4749,15 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
     const interpKey = selectedInterpolatedKeys[0] || null;
 
     const stId = (dbStationId || resolveDefaultStationId()).slice(0, 10).replace(/'/g, "''");
+    const stCode = extractStationNumericCode(stId);
+    const nowUtcStr = formatUTC(new Date(), 'yyyy-MM-dd HH:mm:ss');
     const sourceStr = (dbSource || 'TideTool').slice(0, 20).replace(/'/g, "''");
     const operatorStr = (dbOperator || 'BIG').slice(0, 20).replace(/'/g, "''");
-    const remarkStr = (dbRemark || `Exported from Tide Tools on ${formatUTC(new Date(), 'yyyy-MM-dd HH:mm:ss')}`).replace(/'/g, "''");
+    const remarkStr = (dbRemark || `Exported from Tide Tools on ${nowUtcStr}`).replace(/'/g, "''");
 
     const verb = dbSqlMode === 'REPLACE' ? 'REPLACE' : (dbSqlMode === 'INSERT_IGNORE' ? 'INSERT IGNORE' : 'INSERT');
-
-    const formatFloatSql = (val: any) => {
-      if (typeof val !== 'number' || isNaN(val) || val === 999 || val === -999) return 'NULL';
-      return Number(val.toFixed(3)).toString();
-    };
+    const cols = getActiveValidDataSchemaColumns();
+    const colListSql = cols.map(c => `\`${c.Field}\``).join(', ');
 
     const statements: string[] = [];
     const chunkSize = 250;
@@ -4555,28 +4767,17 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
 
       chunk.forEach((r: any, idx: number) => {
         const globalIdx = c + idx;
-        const d = r.timestamp;
-        const pad = (n: number) => n.toString().padStart(2, '0');
-        const dtStr = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
-        const recId = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
-
-        const combVal = combKey ? getDbRecordVal(r, globalIdx, combKey) : null;
-        const interpVal = interpKey ? getDbRecordVal(r, globalIdx, interpKey) : null;
-        const s1Val = s1Key ? getDbRecordVal(r, globalIdx, s1Key) : null;
-        const s2Val = s2Key ? getDbRecordVal(r, globalIdx, s2Key) : null;
-        const s3Val = s3Key ? getDbRecordVal(r, globalIdx, s3Key) : null;
-
-        const cSql = formatFloatSql(combVal);
-        const iSql = formatFloatSql(interpVal) === 'NULL' ? '0' : formatFloatSql(interpVal);
-        const s1Sql = formatFloatSql(s1Val);
-        const s2Sql = formatFloatSql(s2Val);
-        const s3Sql = formatFloatSql(s3Val);
-
-        valueRows.push(`(${recId}, '${stId}', '${dtStr}', ${cSql}, ${iSql}, ${s1Sql}, ${s2Sql}, ${s3Sql}, '${sourceStr}', '${operatorStr}', '${remarkStr}')`);
+        valueRows.push(
+          buildRowSqlForTable(
+            r, globalIdx, cols, stId, stCode, nowUtcStr,
+            sourceStr, operatorStr, remarkStr,
+            s1Key, s2Key, s3Key, combKey, interpKey
+          )
+        );
       });
 
       if (valueRows.length > 0) {
-        statements.push(`${verb} INTO \`validdata2\` (\`RecId\`, \`StationId\`, \`TimeStamp\`, \`combination\`, \`Interpolation\`, \`Sensor1\`, \`Sensor2\`, \`Sensor3\`, \`Source\`, \`Operator\`, \`Remark\`) VALUES\n  ${valueRows.join(',\n  ')}`);
+        statements.push(`${verb} INTO \`${dbTargetTable}\` (${colListSql}) VALUES\n  ${valueRows.join(',\n  ')}`);
       }
     }
 
@@ -4608,46 +4809,58 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
     const interpKey = selectedInterpolatedKeys[0] || null;
 
     const stId = (dbStationId || resolveDefaultStationId()).slice(0, 10).replace(/'/g, "''");
+    const stCode = extractStationNumericCode(stId);
+    const nowUtcStr = formatUTC(new Date(), 'yyyy-MM-dd HH:mm:ss');
     const sourceStr = (dbSource || 'TideTool').slice(0, 20).replace(/'/g, "''");
     const operatorStr = (dbOperator || 'BIG').slice(0, 20).replace(/'/g, "''");
-    const remarkStr = (dbRemark || `Exported from Tide Tools on ${formatUTC(new Date(), 'yyyy-MM-dd HH:mm:ss')}`).replace(/'/g, "''");
+    const remarkStr = (dbRemark || `Exported from Tide Tools on ${nowUtcStr}`).replace(/'/g, "''");
 
     const verb = dbSqlMode === 'REPLACE' ? 'REPLACE' : (dbSqlMode === 'INSERT_IGNORE' ? 'INSERT IGNORE' : 'INSERT');
+    const cols = getActiveValidDataSchemaColumns();
+    const colListSql = cols.map(c => `\`${c.Field}\``).join(', ');
 
     const lines: string[] = [];
     lines.push(`-- ========================================================`);
-    lines.push(`-- MySQL Dump Export for table: validdata2`);
-    lines.push(`-- Station: ${stId}`);
-    lines.push(`-- Generated: ${formatUTC(new Date(), 'yyyy-MM-dd HH:mm:ss')} UTC`);
+    lines.push(`-- MySQL Dump Export for table: ${dbTargetTable}`);
+    lines.push(`-- Station: ${stId}${dbTargetTable === 'validdata' ? ` (recID prefix: ${stCode})` : ''}`);
+    lines.push(`-- Generated: ${nowUtcStr} UTC`);
     lines.push(`-- Selected Sensor1: ${s1Key || '(NULL)'}`);
     lines.push(`-- Selected Sensor2: ${s2Key || '(NULL)'}`);
     lines.push(`-- Selected Sensor3: ${s3Key || '(NULL)'}`);
     lines.push(`-- Selected combination: ${combKey || '(NULL)'}`);
-    lines.push(`-- Selected Interpolation: ${interpKey || '(NULL)'}`);
+    lines.push(`-- Selected ${dbTargetTable === 'validdata' ? 'Intp' : 'Interpolation'}: ${interpKey || '(NULL)'}`);
     lines.push(`-- Total records: ${totalRowsCount}`);
     lines.push(`-- ========================================================\n`);
     
     if (!previewRows) {
-      lines.push(`CREATE TABLE IF NOT EXISTS \`validdata2\` (`);
-      lines.push(`  \`RecId\` bigint(20) NOT NULL,`);
-      lines.push(`  \`StationId\` varchar(10) NOT NULL,`);
-      lines.push(`  \`TimeStamp\` datetime NOT NULL,`);
-      lines.push(`  \`combination\` float DEFAULT NULL,`);
-      lines.push(`  \`Interpolation\` float NOT NULL,`);
-      lines.push(`  \`Sensor1\` float DEFAULT NULL,`);
-      lines.push(`  \`Sensor2\` float DEFAULT NULL,`);
-      lines.push(`  \`Sensor3\` float DEFAULT NULL,`);
-      lines.push(`  \`Source\` varchar(20) DEFAULT NULL,`);
-      lines.push(`  \`Operator\` varchar(20) DEFAULT NULL,`);
-      lines.push(`  \`Remark\` text,`);
-      lines.push(`  PRIMARY KEY (\`RecId\`)`);
-      lines.push(`) ENGINE=MyISAM DEFAULT CHARSET=latin1;\n`);
+      if (dbTargetTable === 'validdata') {
+        lines.push(`CREATE TABLE IF NOT EXISTS \`validdata\` (`);
+        cols.forEach((col, i) => {
+          const nullStr = col.Null === 'NO' ? 'NOT NULL' : 'DEFAULT NULL';
+          const pkCol = cols.find(c => c.Key === 'PRI')?.Field || 'recID';
+          const comma = i < cols.length - 1 || pkCol ? ',' : '';
+          lines.push(`  \`${col.Field}\` ${col.Type} ${nullStr}${comma}`);
+        });
+        const pkCol = cols.find(c => c.Key === 'PRI')?.Field || 'recID';
+        lines.push(`  PRIMARY KEY (\`${pkCol}\`)`);
+        lines.push(`) ENGINE=MyISAM DEFAULT CHARSET=latin1;\n`);
+      } else {
+        lines.push(`CREATE TABLE IF NOT EXISTS \`validdata2\` (`);
+        lines.push(`  \`RecId\` bigint(20) NOT NULL,`);
+        lines.push(`  \`StationId\` varchar(10) NOT NULL,`);
+        lines.push(`  \`TimeStamp\` datetime NOT NULL,`);
+        lines.push(`  \`combination\` float DEFAULT NULL,`);
+        lines.push(`  \`Interpolation\` float NOT NULL,`);
+        lines.push(`  \`Sensor1\` float DEFAULT NULL,`);
+        lines.push(`  \`Sensor2\` float DEFAULT NULL,`);
+        lines.push(`  \`Sensor3\` float DEFAULT NULL,`);
+        lines.push(`  \`Source\` varchar(20) DEFAULT NULL,`);
+        lines.push(`  \`Operator\` varchar(20) DEFAULT NULL,`);
+        lines.push(`  \`Remark\` text,`);
+        lines.push(`  PRIMARY KEY (\`RecId\`)`);
+        lines.push(`) ENGINE=MyISAM DEFAULT CHARSET=latin1;\n`);
+      }
     }
-
-    const formatFloatSql = (val: any) => {
-      if (typeof val !== 'number' || isNaN(val) || val === 999 || val === -999) return 'NULL';
-      return Number(val.toFixed(3)).toString();
-    };
 
     const chunkSize = previewRows ? previewRows : 250;
     for (let c = 0; c < exportData.length; c += chunkSize) {
@@ -4656,28 +4869,17 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
 
       chunk.forEach((r: any, idx: number) => {
         const globalIdx = c + idx;
-        const d = r.timestamp;
-        const pad = (n: number) => n.toString().padStart(2, '0');
-        const dtStr = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
-        const recId = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
-
-        const combVal = combKey ? getDbRecordVal(r, globalIdx, combKey) : null;
-        const interpVal = interpKey ? getDbRecordVal(r, globalIdx, interpKey) : null;
-        const s1Val = s1Key ? getDbRecordVal(r, globalIdx, s1Key) : null;
-        const s2Val = s2Key ? getDbRecordVal(r, globalIdx, s2Key) : null;
-        const s3Val = s3Key ? getDbRecordVal(r, globalIdx, s3Key) : null;
-
-        const cSql = formatFloatSql(combVal);
-        const iSql = formatFloatSql(interpVal) === 'NULL' ? '0' : formatFloatSql(interpVal);
-        const s1Sql = formatFloatSql(s1Val);
-        const s2Sql = formatFloatSql(s2Val);
-        const s3Sql = formatFloatSql(s3Val);
-
-        valueRows.push(`(${recId}, '${stId}', '${dtStr}', ${cSql}, ${iSql}, ${s1Sql}, ${s2Sql}, ${s3Sql}, '${sourceStr}', '${operatorStr}', '${remarkStr}')`);
+        valueRows.push(
+          buildRowSqlForTable(
+            r, globalIdx, cols, stId, stCode, nowUtcStr,
+            sourceStr, operatorStr, remarkStr,
+            s1Key, s2Key, s3Key, combKey, interpKey
+          )
+        );
       });
 
       if (valueRows.length > 0) {
-        lines.push(`${verb} INTO \`validdata2\` (\`RecId\`, \`StationId\`, \`TimeStamp\`, \`combination\`, \`Interpolation\`, \`Sensor1\`, \`Sensor2\`, \`Sensor3\`, \`Source\`, \`Operator\`, \`Remark\`) VALUES\n  ${valueRows.join(',\n  ')};`);
+        lines.push(`${verb} INTO \`${dbTargetTable}\` (${colListSql}) VALUES\n  ${valueRows.join(',\n  ')};`);
       }
     }
 
@@ -4690,7 +4892,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
 
   const handleDownloadDbSql = () => {
     if (selectedSensorKeys.length === 0 && selectedCombinedKeys.length === 0 && selectedInterpolatedKeys.length === 0) {
-      setDbValidationMsg('Pilih minimal satu data sensor, combined, atau interpolated untuk diekspor ke validdata2.');
+      setDbValidationMsg(`Pilih minimal satu data sensor, combined, atau interpolated untuk diekspor ke ${dbTargetTable}.`);
       return;
     }
     const sqlContent = generateValidData2Sql();
@@ -4698,7 +4900,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    const filename = `validdata2_${(dbStationId || title || 'station').replace(/[^a-zA-Z0-9_-]/g, '_')}_${formatUTC(new Date(), 'yyyyMMdd_HHmmss')}.sql`;
+    const filename = `${dbTargetTable}_${(dbStationId || title || 'station').replace(/[^a-zA-Z0-9_-]/g, '_')}_${formatUTC(new Date(), 'yyyyMMdd_HHmmss')}.sql`;
     link.setAttribute('download', filename);
     document.body.appendChild(link);
     link.click();
@@ -4708,7 +4910,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
 
   const handleCopyDbSql = () => {
     if (selectedSensorKeys.length === 0 && selectedCombinedKeys.length === 0 && selectedInterpolatedKeys.length === 0) {
-      setDbValidationMsg('Pilih minimal satu data sensor, combined, atau interpolated untuk diekspor ke validdata2.');
+      setDbValidationMsg(`Pilih minimal satu data sensor, combined, atau interpolated untuk diekspor ke ${dbTargetTable}.`);
       return;
     }
     const sqlContent = generateValidData2Sql();
@@ -4720,18 +4922,11 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
 
   const handleDirectExportToMysql = async () => {
     if (selectedSensorKeys.length === 0 && selectedCombinedKeys.length === 0 && selectedInterpolatedKeys.length === 0) {
-      setDbValidationMsg('Pilih minimal satu data sensor, combined, atau interpolated untuk diekspor ke validdata2.');
+      setDbValidationMsg(`Pilih minimal satu data sensor, combined, atau interpolated untuk diekspor ke ${dbTargetTable}.`);
       return;
     }
 
-    const saved = localStorage.getItem('tide_db_credentials');
-    let creds = dbCredentials;
-    if (!creds && saved) {
-      try { creds = JSON.parse(saved); } catch (e) {}
-    }
-    if (!creds) {
-      creds = { host: '10.10.140.19', port: '3306', user: 'root', password: 'r00t', database: 'bako' };
-    }
+    const creds = dbCredentials || getSavedDbCredentials();
 
     setIsDirectExporting(true);
     setDirectExportError(null);
@@ -4758,6 +4953,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
             user: creds.user || 'root',
             password: creds.password ?? '',
             database: creds.database || 'bako',
+            targetTable: dbTargetTable,
             autoCreateTable: i === 0,
             sqlStatements: batch
           })
@@ -4792,7 +4988,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
         }
         totalCount = filtered.length;
       }
-      setDirectExportSuccess(`Berhasil mengekspor ${totalCount.toLocaleString()} baris data ke tabel validdata2 dalam database ${creds.database || 'bako'} (Server: ${creds.host || '10.10.140.19'})!`);
+      setDirectExportSuccess(`Berhasil mengekspor ${totalCount.toLocaleString()} baris data ke tabel ${dbTargetTable} dalam database ${creds.database || 'bako'} (Server: ${creds.host || '10.10.140.19'})!`);
     } catch (err: any) {
       setDirectExportError(err.message || 'Terjadi kesalahan jaringan atau server saat mengekspor ke database.');
     } finally {
@@ -6195,7 +6391,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
             </div>
         )}
 
-        {/* --- Database Export Modal (Table validdata2) --- */}
+        {/* --- Database Export Modal (Table validdata / validdata2) --- */}
         {showDbExportModal && (
           <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-[100] flex items-center justify-center p-4 animate-in fade-in duration-200">
             <div className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl overflow-hidden border border-slate-200 animate-in zoom-in-95 duration-200 flex flex-col max-h-[90vh]">
@@ -6208,10 +6404,10 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
                   <div>
                     <h3 className="text-lg sm:text-xl font-black text-slate-800 font-display tracking-tight flex items-center gap-2">
                       Ekspor ke Basis Data
-                      <span className="text-xs px-2.5 py-0.5 bg-emerald-100 text-emerald-800 font-mono font-bold rounded-lg">validdata2</span>
+                      <span className="text-xs px-2.5 py-0.5 bg-emerald-100 text-emerald-800 font-mono font-bold rounded-lg">{dbTargetTable}</span>
                     </h3>
                     <p className="text-xs text-slate-500 font-medium mt-0.5">
-                      Pilih data untuk diekspor ke tabel SQL <code className="font-mono text-emerald-700 font-bold">validdata2</code> (Maks. 3 Sensor, 1 Combined, 1 Interpolated).
+                      Pilih data untuk diekspor ke tabel SQL <code className="font-mono text-emerald-700 font-bold">{dbTargetTable}</code> (Maks. 3 Sensor, 1 Combined, 1 Interpolated).
                     </p>
                   </div>
                 </div>
@@ -6225,6 +6421,79 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
 
               {/* Modal Scrollable Body */}
               <div className="p-5 sm:p-6 overflow-y-auto space-y-5 flex-1 text-xs">
+
+                {/* Target Table Selector */}
+                <div className="p-3.5 bg-slate-50/90 border border-slate-200 rounded-2xl space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-black text-slate-500 uppercase tracking-wider">Pilih Tabel SQL Tujuan</span>
+                    {isDbConnected && (
+                      <span className="text-[10px] font-mono text-slate-500">
+                        {isLoadingSchema
+                          ? 'Memeriksa skema tabel...'
+                          : liveTableSchema && liveTableSchema.table === dbTargetTable
+                            ? liveTableSchema.exists
+                              ? `Skema MySQL terdeteksi (${liveTableSchema.columns.length} kolom)`
+                              : `Tabel '${dbTargetTable}' belum ada (akan dibuat otomatis)`
+                            : `Template standar ${dbTargetTable}`}
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDbTargetTable('validdata2');
+                        setDbValidationMsg('');
+                        setDirectExportSuccess(null);
+                        setDirectExportError(null);
+                        if (isDbConnected) fetchTargetTableSchema('validdata2');
+                      }}
+                      className={cn(
+                        "p-3 rounded-xl border text-left transition-all",
+                        dbTargetTable === 'validdata2'
+                          ? "bg-emerald-50 border-emerald-400 ring-1 ring-emerald-300 text-emerald-950"
+                          : "bg-white border-slate-200 hover:bg-slate-50 text-slate-700"
+                      )}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-mono font-black text-xs">validdata2</span>
+                        {dbTargetTable === 'validdata2' && (
+                          <span className="text-[9px] font-bold px-2 py-0.5 bg-emerald-600 text-white rounded-full">Dipilih</span>
+                        )}
+                      </div>
+                      <div className="text-[10px] text-slate-500 mt-1 leading-snug">
+                        Kolom: <span className="font-mono">RecId, StationId, TimeStamp, combination, Interpolation, Sensor1..3, Source, Operator, Remark</span>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDbTargetTable('validdata');
+                        setDbValidationMsg('');
+                        setDirectExportSuccess(null);
+                        setDirectExportError(null);
+                        if (isDbConnected) fetchTargetTableSchema('validdata');
+                      }}
+                      className={cn(
+                        "p-3 rounded-xl border text-left transition-all",
+                        dbTargetTable === 'validdata'
+                          ? "bg-sky-50 border-sky-400 ring-1 ring-sky-300 text-sky-950"
+                          : "bg-white border-slate-200 hover:bg-slate-50 text-slate-700"
+                      )}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-mono font-black text-xs">validdata</span>
+                        {dbTargetTable === 'validdata' && (
+                          <span className="text-[9px] font-bold px-2 py-0.5 bg-sky-600 text-white rounded-full">Dipilih</span>
+                        )}
+                      </div>
+                      <div className="text-[10px] text-slate-500 mt-1 leading-snug">
+                        Kolom: <span className="font-mono">recID (Kode+TS), StationID, TimeStamp, Sensor1..3, Intp, combination, Prediction, CreateData/By, Last_Update/By</span>
+                      </div>
+                    </button>
+                  </div>
+                </div>
                 
                 {/* Live MySQL Database Connection Banner */}
                 {isDbConnected ? (
@@ -6239,12 +6508,12 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
                           <span className="px-2 py-0.5 text-[9px] bg-emerald-200 text-emerald-900 rounded-full font-mono font-black tracking-wide">ONLINE</span>
                         </div>
                         <div className="text-[10px] text-emerald-700 font-mono mt-0.5">
-                          Host: <span className="font-bold">{dbCredentials?.host || '10.10.140.19'}:{dbCredentials?.port || '3306'}</span> &bull; Tabel: <span className="font-bold">validdata2</span>
+                          Host: <span className="font-bold">{dbCredentials?.host || '10.10.140.19'}:{dbCredentials?.port || '3306'}</span> &bull; Tabel: <span className="font-bold">{dbTargetTable}</span>
                         </div>
                       </div>
                     </div>
                     <button
-                      onClick={() => checkDbConnectionStatus(true)}
+                      onClick={() => checkDbConnectionStatus(true, dbTargetTable)}
                       disabled={isCheckingDbConn}
                       title="Uji ulang status koneksi ke MySQL"
                       className="px-2.5 py-1 bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-xl text-[10px] font-bold shadow-xs transition-colors flex items-center gap-1.5 self-end sm:self-center shrink-0"
@@ -6354,15 +6623,19 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
                   )}>
                     <span className="text-[10px] font-black uppercase tracking-wider">Interpolated Data</span>
                     <span className="text-lg font-black font-mono mt-0.5">{selectedInterpolatedKeys.length} / 1</span>
-                    <span className="text-[9px] text-slate-400 font-medium">Mapped to Interpolation</span>
+                    <span className="text-[9px] text-slate-400 font-medium">Mapped to {dbTargetTable === 'validdata' ? 'Intp' : 'Interpolation'}</span>
                   </div>
                 </div>
 
                 {/* Mapping Overview Card */}
                 <div className="p-3.5 bg-slate-50/80 rounded-2xl border border-slate-200/80 space-y-2">
                   <div className="text-[10px] font-black text-slate-500 uppercase tracking-wider flex items-center justify-between">
-                    <span>Pemetaan Kolom Tabel SQL (validdata2):</span>
-                    <span className="font-mono text-[9px] text-slate-400">MySQL Schema Engine: MyISAM</span>
+                    <span>Pemetaan Kolom Tabel SQL ({dbTargetTable}):</span>
+                    <span className="font-mono text-[9px] text-slate-400">
+                      {dbTargetTable === 'validdata'
+                        ? `recID: ${extractStationNumericCode(dbStationId || resolveDefaultStationId())} + YYYYMMDDHHmmss`
+                        : 'MySQL Schema Engine: MyISAM'}
+                    </span>
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center text-[11px]">
                     <div className="bg-white p-2 rounded-xl border border-slate-200 shadow-xs">
@@ -6390,12 +6663,20 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
                       </div>
                     </div>
                     <div className="bg-white p-2 rounded-xl border border-slate-200 shadow-xs">
-                      <div className="text-[9px] font-bold text-slate-400 uppercase">Interpolation</div>
-                      <div className="font-mono font-bold text-rose-700 truncate mt-0.5" title={selectedInterpolatedKeys[0] || '0.0 (Default)'}>
-                        {selectedInterpolatedKeys[0] || <span className="text-slate-300 font-normal">0.0 (Default)</span>}
+                      <div className="text-[9px] font-bold text-slate-400 uppercase">{dbTargetTable === 'validdata' ? 'Intp' : 'Interpolation'}</div>
+                      <div className="font-mono font-bold text-rose-700 truncate mt-0.5" title={selectedInterpolatedKeys[0] || (dbTargetTable === 'validdata' ? 'NULL' : '0.0 (Default)')}>
+                        {selectedInterpolatedKeys[0] || <span className="text-slate-300 font-normal">{dbTargetTable === 'validdata' ? 'NULL' : '0.0 (Default)'}</span>}
                       </div>
                     </div>
                   </div>
+                  {dbTargetTable === 'validdata' && (
+                    <div className="text-[10px] text-slate-500 font-mono pt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span>Kolom aktif:</span>
+                      <span className="text-slate-700 font-semibold">
+                        {getActiveValidDataSchemaColumns().map(c => c.Field).join(', ')}
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 {/* Metadata & SQL Parameters Form */}
@@ -6404,7 +6685,9 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
                   
                   <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                     <div className="space-y-1">
-                      <label className="text-[10px] font-bold text-slate-600 block">StationId (Maks 10 Kar)</label>
+                      <label className="text-[10px] font-bold text-slate-600 block">
+                        {dbTargetTable === 'validdata' ? 'StationID (Maks 10 Kar)' : 'StationId (Maks 10 Kar)'}
+                      </label>
                       <input 
                         type="text" 
                         maxLength={10}
@@ -6416,7 +6699,9 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
                     </div>
 
                     <div className="space-y-1">
-                      <label className="text-[10px] font-bold text-slate-600 block">Operator (Maks 20 Kar)</label>
+                      <label className="text-[10px] font-bold text-slate-600 block">
+                        {dbTargetTable === 'validdata' ? 'CreateBy / UpdateBy' : 'Operator (Maks 20 Kar)'}
+                      </label>
                       <input 
                         type="text" 
                         maxLength={20}
@@ -6606,7 +6891,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
                   <div className="space-y-2">
                     <div className="flex items-center justify-between px-1">
                       <div className="text-[10px] font-black text-rose-800 uppercase tracking-widest">
-                        4. Interpolated Data (Interpolation)
+                        4. Interpolated Data ({dbTargetTable === 'validdata' ? 'Intp' : 'Interpolation'})
                       </div>
                       <span className="text-[10px] font-bold text-rose-700 bg-rose-50 px-2 py-0.5 rounded-md">
                         Maks. 1 data
@@ -6647,7 +6932,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
                   <div className="flex items-center justify-between px-1">
                     <div className="text-[10px] font-black text-slate-500 uppercase tracking-widest flex items-center gap-1.5">
                       <Code size={13} className="text-slate-600" />
-                      Preview Query SQL (Tabel validdata2)
+                      Preview Query SQL (Tabel {dbTargetTable})
                     </div>
                     <span className="text-[10px] text-slate-400 font-mono">10 Baris Pertama</span>
                   </div>
@@ -6661,7 +6946,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
               {/* Modal Footer */}
               <div className="p-4 sm:p-5 bg-slate-50 border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-3">
                 <div className="text-[11px] text-slate-500 font-medium text-center sm:text-left">
-                  Tabel target: <span className="font-mono font-bold text-slate-700">validdata2</span> ({records.length} data points)
+                  Tabel target: <span className="font-mono font-bold text-slate-700">{dbTargetTable}</span> ({records.length} data points)
                 </div>
                 <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
                   <button 
@@ -6690,7 +6975,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
                   <button 
                     onClick={handleDirectExportToMysql}
                     disabled={!isDbConnected || isDirectExporting}
-                    title={!isDbConnected ? "Hubungkan database di panel Connect terlebih dahulu untuk mengaktifkan ekspor langsung." : "Ekspor langsung ke database validdata2"}
+                    title={!isDbConnected ? "Hubungkan database di panel Connect terlebih dahulu untuk mengaktifkan ekspor langsung." : `Ekspor langsung ke database ${dbTargetTable}`}
                     className={cn(
                       "px-5 py-2.5 text-xs font-black rounded-xl shadow-sm transition-all flex items-center gap-2",
                       isDbConnected && !isDirectExporting
