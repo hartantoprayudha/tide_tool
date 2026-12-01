@@ -71,6 +71,8 @@ export default function ConnectView({
   const [customQueryText, setCustomQueryText] = useState('');
   
   const [isLoading, setIsLoading] = useState(false);
+  const [fetchProgress, setFetchProgress] = useState(0);
+  const [fetchStage, setFetchStage] = useState('Menghubungkan ke database...');
   const [isTesting, setIsTesting] = useState(false);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
@@ -355,9 +357,19 @@ export default function ConnectView({
 
   const handleFetchData = async () => {
     setIsLoading(true);
+    setFetchProgress(8);
+    setFetchStage(`Mengambil data dari tabel ${selectedTable}...`);
     setError('');
     setSuccessMsg('');
     saveCredentials();
+
+    const progressTimer = window.setInterval(() => {
+      setFetchProgress(prev => {
+        if (prev >= 82) return prev;
+        const step = Math.max(1, Math.round((82 - prev) * 0.14));
+        return Math.min(82, prev + step);
+      });
+    }, 150);
 
     let formattedStart = undefined;
     let formattedEnd = undefined;
@@ -371,36 +383,23 @@ export default function ConnectView({
     }
 
     try {
-      // First, get station list if we can
-      let stationMap: Record<string, any> = {};
-      try {
-        const stationRes = await fetch('/api/db/connect', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...buildAuthPayload(), table: 'stationlist', limit: 1000 })
-        });
-        const stationData = await stationRes.json();
-        if (stationData.success && Array.isArray(stationData.data)) {
-          stationData.data.forEach((st: any) => {
-            const stId = st.StationID || st.StationId || st.stationid || st.id;
-            if (stId) {
-              stationMap[stId] = st;
-            }
-          });
-          registerDbStations(stationData.data);
-          const updated = getAllStations();
-          setStations(updated.map((s: any) => ({ id: s.id, name: s.name })));
-        }
-      } catch (e) {
-        console.warn("Could not fetch station list:", e);
-      }
-
-      // Then fetch actual data (only pass queryOverride when user explicitly edits custom SQL)
+      // Fetch stationlist (if needed) and main data query concurrently
       const queryOverride = (isCustomQuery && customQueryText.trim())
         ? customQueryText.trim()
         : undefined;
 
-      const res = await fetch('/api/db/connect', {
+      const stationFetchPromise = fetch('/api/db/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...buildAuthPayload(), table: 'stationlist', limit: 1000 })
+      })
+        .then(r => r.json())
+        .catch(e => {
+          console.warn("Could not fetch station list:", e);
+          return null;
+        });
+
+      const dataFetchPromise = fetch('/api/db/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 
@@ -411,9 +410,25 @@ export default function ConnectView({
             endDate: formattedEnd,
             queryOverride
         })
-      });
-      
-      const data = await res.json();
+      }).then(r => r.json());
+
+      const [stationData, data] = await Promise.all([stationFetchPromise, dataFetchPromise]);
+      window.clearInterval(progressTimer);
+      setFetchProgress(86);
+      setFetchStage('Menyusun data & metadata stasiun...');
+
+      let stationMap: Record<string, any> = {};
+      if (stationData?.success && Array.isArray(stationData.data)) {
+        stationData.data.forEach((st: any) => {
+          const stId = st.StationID || st.StationId || st.stationid || st.id;
+          if (stId) {
+            stationMap[stId] = st;
+          }
+        });
+        registerDbStations(stationData.data);
+        const updated = getAllStations();
+        setStations(updated.map((s: any) => ({ id: s.id, name: s.name })));
+      }
       
       if (data.success) {
         localStorage.setItem('tide_db_connected', 'true');
@@ -428,56 +443,78 @@ export default function ConnectView({
         }
         
         let stationIdFound = "";
-        
-        // Map database result to format expected by App.tsx
-        // App.tsx expects objects like { Timestamp: 'yyyy-MM-dd HH:mm:ss', Sensor1: value, Sensor2: value, Intp: value, ... }
-        const mappedData = data.data.map((row: any) => {
+        const excludeKeys = new Set([
+          'RecId', 'recID', 'recId', 'RECID',
+          'StationID', 'StationId',
+          'TimeStamp', 'Timestamp',
+          'CreateData', 'CreateBy', 'Last_Update', 'UpdateBy',
+          'Prediction', 'Source', 'Operator', 'Remark',
+          'Interpolation', 'combination', 'Intp'
+        ]);
+        const sampleKeys = Object.keys(data.data[0]);
+        const sensorKeysToCopy = sampleKeys.filter(k => !excludeKeys.has(k) && !k.startsWith('ErCd'));
+        const hasInterpolationCol = sampleKeys.includes('Interpolation') && selectedTable !== 'data_vsat5';
+        const hasIntpCol = sampleKeys.includes('Intp');
+        const hasCombinationCol = sampleKeys.includes('combination');
+
+        let isSorted = true;
+        let prevTsStr = "";
+        let hasSensor1 = false;
+        let hasIntp = false;
+        let hasCombination = false;
+        const firstNonEmptyOther: Record<string, boolean> = {};
+        const mappedData: any[] = new Array(data.data.length);
+
+        for (let i = 0; i < data.data.length; i++) {
+          const row = data.data[i];
           const newRow: any = {};
-          
+
           if (row.StationID) stationIdFound = row.StationID;
-          if (row.StationId) stationIdFound = row.StationId; // Case variation in ValidData table
-          
-          // Map TimeStamp, format precisely to 'yyyy-MM-dd HH:mm:ss' to make it bulletproof
-          let rawTs = row.TimeStamp || row.Timestamp;
+          else if (row.StationId) stationIdFound = row.StationId;
+
+          const rawTs = row.TimeStamp || row.Timestamp;
           if (rawTs) {
-             let tsStr = "";
-             if (rawTs instanceof Date) {
-                 tsStr = format(rawTs, 'yyyy-MM-dd HH:mm:ss');
-             } else {
-                 tsStr = String(rawTs);
-             }
-             newRow['Timestamp'] = tsStr;
-          }
-          
-          // Map Intp and combination if present in validdata / validdata2
-          if (row.Intp !== undefined && row.Intp !== null) {
-             newRow['Intp'] = row.Intp;
-          } else if (row.Interpolation !== undefined && row.Interpolation !== null && selectedTable !== 'data_vsat5') {
-             newRow['Intp'] = row.Interpolation;
-          }
-          
-          if (row.combination !== undefined && row.combination !== null) {
-             newRow['combination'] = row.combination;
+            const tsStr = rawTs instanceof Date ? format(rawTs, 'yyyy-MM-dd HH:mm:ss') : String(rawTs);
+            newRow['Timestamp'] = tsStr;
+            if (prevTsStr && tsStr < prevTsStr) {
+              isSorted = false;
+            }
+            prevTsStr = tsStr;
           }
 
-          // Determine generic sensor columns from row keys. Exclude metadata columns
-          const excludeKeys = ['RecId', 'recID', 'recId', 'RECID', 'StationID', 'StationId', 'TimeStamp', 'Timestamp', 'CreateData', 'CreateBy', 'Last_Update', 'UpdateBy', 'Prediction', 'Source', 'Operator', 'Remark', 'Interpolation', 'combination', 'Intp'];
-          
-          Object.keys(row).forEach(k => {
-             if (!excludeKeys.includes(k) && !k.startsWith('ErCd')) {
-                 newRow[k] = row[k];
-             }
-          });
-          
-          return newRow;
-        });
+          if (hasIntpCol && row.Intp !== undefined && row.Intp !== null) {
+            newRow['Intp'] = row.Intp;
+            if (row.Intp !== '') hasIntp = true;
+          } else if (hasInterpolationCol && row.Interpolation !== undefined && row.Interpolation !== null) {
+            newRow['Intp'] = row.Interpolation;
+            if (row.Interpolation !== '') hasIntp = true;
+          }
 
-        // Ensure sorted chronologically (DB usually descendant for LIMIT if we want latest, but script expects chronological)
-        mappedData.sort((a: any, b: any) => {
+          if (hasCombinationCol && row.combination !== undefined && row.combination !== null) {
+            newRow['combination'] = row.combination;
+            if (row.combination !== '') hasCombination = true;
+          }
+
+          for (let kIdx = 0; kIdx < sensorKeysToCopy.length; kIdx++) {
+            const k = sensorKeysToCopy[kIdx];
+            const v = row[k];
+            newRow[k] = v;
+            if (v != null && v !== '') {
+              if (k === 'Sensor1') hasSensor1 = true;
+              else firstNonEmptyOther[k] = true;
+            }
+          }
+
+          mappedData[i] = newRow;
+        }
+
+        if (!isSorted) {
+          mappedData.sort((a: any, b: any) => {
             const tsA = typeof a.Timestamp === 'string' ? a.Timestamp : String(a.Timestamp || '');
             const tsB = typeof b.Timestamp === 'string' ? b.Timestamp : String(b.Timestamp || '');
             return tsA < tsB ? -1 : (tsA > tsB ? 1 : 0);
-        });
+          });
+        }
 
         // Call station meta loader if we found a station ID (from rows or active filter)
         const resolvedStationId = String(stationIdFound || stationQuery || "").trim();
@@ -518,24 +555,24 @@ export default function ConnectView({
           setSuccessMsg(`Berhasil memuat ${mappedData.length} baris dari tabel ${currentTableLabel}`);
         }
         
-        // Find default sensor Name (usually Sensor1, or Intp, or combination)
+        // Determine preferred sensor without extra full-array scans
         const sampleRow = mappedData[0] || {};
         const sensorColumns = Object.keys(sampleRow).filter(k => k !== 'Timestamp');
         
         let preferredSensor = '';
-        if (sensorColumns.includes('Sensor1') && mappedData.some((r: any) => r.Sensor1 != null && r.Sensor1 !== '')) {
+        if (hasSensor1) {
           preferredSensor = 'Sensor1';
-        } else if (sensorColumns.includes('Intp') && mappedData.some((r: any) => r.Intp != null && r.Intp !== '')) {
+        } else if (hasIntp) {
           preferredSensor = 'Intp';
-        } else if (sensorColumns.includes('combination') && mappedData.some((r: any) => r.combination != null && r.combination !== '')) {
+        } else if (hasCombination) {
           preferredSensor = 'combination';
         } else {
-          preferredSensor = sensorColumns.find((c: any) => mappedData.some((r: any) => r[c] != null && r[c] !== '')) || sensorColumns[0] || 'Sensor1';
+          preferredSensor = sensorColumns.find((c: any) => firstNonEmptyOther[c]) || sensorColumns[0] || 'Sensor1';
         }
         
-        setTimeout(() => {
-            onDataLoaded(mappedData, preferredSensor);
-        }, 1500);
+        setFetchProgress(100);
+        setFetchStage('Menampilkan grafik di Dashboard...');
+        onDataLoaded(mappedData, preferredSensor);
 
       } else {
         const errMsg = data.error || 'Gagal terhubung ke database.';
@@ -554,7 +591,9 @@ export default function ConnectView({
     } catch (err: any) {
       setError(err.message || 'Terjadi kesalahan jaringan.');
     } finally {
+      window.clearInterval(progressTimer);
       setIsLoading(false);
+      setFetchProgress(0);
     }
   };
 
@@ -1355,6 +1394,23 @@ export default function ConnectView({
             </div>
           )}
 
+          {isLoading && (
+            <div className="mt-6 p-4 rounded-xl bg-sky-50/70 border border-sky-200 flex flex-col gap-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs font-bold text-slate-700 truncate">{fetchStage}</span>
+                <span className="text-xs font-black font-mono text-[#0284c7] tabular-nums shrink-0">
+                  {Math.min(100, Math.max(0, Math.round(fetchProgress)))}%
+                </span>
+              </div>
+              <div className="w-full h-2.5 bg-white rounded-full overflow-hidden border border-sky-200/80">
+                <div
+                  className="h-full bg-gradient-to-r from-[#0284c7] to-sky-400 rounded-full transition-all duration-200 ease-out"
+                  style={{ width: `${Math.min(100, Math.max(0, Math.round(fetchProgress)))}%` }}
+                />
+              </div>
+            </div>
+          )}
+
           <div className="mt-6 flex justify-end gap-3">
             {isCrashedError && (
               <button
@@ -1372,8 +1428,8 @@ export default function ConnectView({
               disabled={isLoading || isRepairing}
               className="flex items-center gap-2 px-6 py-3 bg-[#1e293b] hover:bg-black text-white rounded-xl text-sm font-black tracking-widest uppercase transition-colors shadow-md disabled:opacity-70 disabled:cursor-not-allowed"
             >
-              {isLoading ? <RotateCw className="animate-spin" size={18} /> : <Download size={18} />}
-              {isLoading ? "Mengambil Data..." : "Import Data"}
+              <Download size={18} />
+              {isLoading ? `Mengambil Data (${Math.min(100, Math.max(0, Math.round(fetchProgress)))}%)...` : "Import Data"}
             </button>
           </div>
           
