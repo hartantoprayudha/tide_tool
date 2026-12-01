@@ -504,12 +504,32 @@ export function registerDbStations(dbStations: Array<any>) {
  */
 export async function syncStationListFromDb(): Promise<TideStation[]> {
   try {
+    let host = "";
+    let port: string | number = 3306;
     const credsStr = localStorage.getItem("tide_db_credentials");
-    if (!credsStr) return getAllStations();
-    const creds = JSON.parse(credsStr);
-    if (!creds || !creds.host || !creds.database) return getAllStations();
+    if (credsStr) {
+      try {
+        const creds = JSON.parse(credsStr);
+        if (creds?.host) host = String(creds.host).trim();
+        if (creds?.port) port = creds.port;
+      } catch (e) {}
+    }
 
-    const trimmedHost = String(creds.host).trim().toLowerCase();
+    if (!host) {
+      try {
+        const cfgRes = await fetch("/api/db/config");
+        const cfg = await cfgRes.json();
+        if (!cfg?.configured) return getAllStations();
+        if (cfg?.host) host = String(cfg.host).trim();
+        if (cfg?.port) port = cfg.port;
+      } catch (e) {
+        return getAllStations();
+      }
+    }
+
+    if (!host) return getAllStations();
+
+    const trimmedHost = host.toLowerCase();
     const isPrivate = (
       trimmedHost === "localhost" ||
       trimmedHost === "127.0.0.1" ||
@@ -530,11 +550,8 @@ export async function syncStationListFromDb(): Promise<TideStation[]> {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        host: creds.host,
-        port: creds.port || 3306,
-        user: creds.user || "root",
-        password: creds.password || "",
-        database: creds.database,
+        host,
+        port,
         table: "stationlist",
         limit: 1000
       }),

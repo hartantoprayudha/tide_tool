@@ -1,3 +1,4 @@
+import "dotenv/config";
 import express from "express";
 import { createServer as createViteServer } from "vite";
 import path from "path";
@@ -56,6 +57,40 @@ function formatDbErrorMessage(error: any, host: string, port: any): string {
   return error.message || 'Gagal terhubung ke database';
 }
 
+function resolveDbConfig(body: any = {}) {
+  const host = (typeof body?.host === 'string' && body.host.trim())
+    ? body.host.trim()
+    : (process.env.DB_HOST || '').trim();
+  const rawPort = (body?.port !== undefined && body?.port !== null && String(body.port).trim())
+    ? String(body.port).trim()
+    : (process.env.DB_PORT || '3306').trim();
+  const port = parseInt(rawPort, 10) || 3306;
+  const user = (typeof body?.user === 'string' && body.user.trim())
+    ? body.user.trim()
+    : (process.env.DB_USER || '').trim();
+  const password = (typeof body?.password === 'string' && body.password.length > 0)
+    ? body.password
+    : (process.env.DB_PASSWORD ?? '');
+  const database = (typeof body?.database === 'string' && body.database.trim())
+    ? body.database.trim()
+    : (process.env.DB_NAME || '').trim();
+  return { host, port, user, password, database };
+}
+
+function validateDbConfig(cfg: ReturnType<typeof resolveDbConfig>): string | null {
+  if (!cfg.host) return "Alamat host MySQL belum dikonfigurasi. Isi Alamat Host di Panel Connect atau atur DB_HOST di file .env.";
+  if (!cfg.user) return "Kredensial DB_USER belum dikonfigurasi di file .env.";
+  if (!cfg.database) return "Nama database DB_NAME belum dikonfigurasi di file .env.";
+  return null;
+}
+
+function sanitizeTableName(table: any, fallback = ''): string {
+  if (typeof table === 'string' && /^[a-zA-Z0-9_]+$/.test(table.trim())) {
+    return table.trim();
+  }
+  return fallback;
+}
+
 async function startServer() {
   const app = express();
   const PORT = 3000;
@@ -64,25 +99,41 @@ async function startServer() {
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
+  // Non-sensitive database endpoint metadata (never exposes user, password, or database name)
+  app.get("/api/db/config", (_req, res) => {
+    const host = (process.env.DB_HOST || '').trim();
+    const port = (process.env.DB_PORT || '3306').trim();
+    const configured = Boolean(
+      host &&
+      (process.env.DB_USER || '').trim() &&
+      (process.env.DB_NAME || '').trim()
+    );
+    res.json({ success: true, host, port, configured });
+  });
+
   // API POST route to test database connection
   app.post("/api/db/test", async (req, res) => {
-    const { host, port, user, password, database } = req.body;
+    const cfg = resolveDbConfig(req.body);
+    const configError = validateDbConfig(cfg);
+    if (configError) {
+      return res.json({ success: false, error: configError, code: 'ENV_NOT_CONFIGURED' });
+    }
     let connection;
     try {
       connection = await mysql.createConnection({
-        host,
-        port: parseInt(port, 10) || 3306,
-        user: user || 'root',
-        password: password || '',
-        database: database || undefined,
+        host: cfg.host,
+        port: cfg.port,
+        user: cfg.user,
+        password: cfg.password,
+        database: cfg.database || undefined,
         connectTimeout: 4000,
         dateStrings: true
       });
       await connection.execute("SELECT 1");
-      res.json({ success: true, message: "Koneksi berhasil." });
+      res.json({ success: true, message: "Koneksi berhasil.", host: cfg.host, port: String(cfg.port) });
     } catch (error: any) {
-      console.warn(`[DB Test] ${error.code || 'FAIL'}: ${error.message} (${host}:${port})`);
-      const errMsg = formatDbErrorMessage(error, host, port);
+      console.warn(`[DB Test] ${error.code || 'FAIL'}: ${error.message} (${cfg.host}:${cfg.port})`);
+      const errMsg = formatDbErrorMessage(error, cfg.host, cfg.port);
       res.json({ success: false, error: errMsg, code: error.code });
     } finally {
       if (connection) {
@@ -137,23 +188,34 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
 
   // API POST route to fetch data from dynamic connection with auto-repair support
   app.post("/api/db/connect", async (req, res) => {
-    const { host, port, user, password, database, table, station, startDate, endDate, queryOverride } = req.body;
+    const { table, station, startDate, endDate, queryOverride } = req.body;
+    const cfg = resolveDbConfig(req.body);
+    const configError = validateDbConfig(cfg);
+    if (configError) {
+      return res.json({ success: false, error: configError, code: 'ENV_NOT_CONFIGURED' });
+    }
+
+    const safeTable = sanitizeTableName(table);
+    if (!safeTable) {
+      return res.status(400).json({ success: false, error: "Nama tabel tidak valid." });
+    }
+
     let connection;
     try {
       connection = await mysql.createConnection({
-        host,
-        port: parseInt(port, 10) || 3306,
-        user: user || 'root',
-        password: password || '',
-        database: database || undefined,
+        host: cfg.host,
+        port: cfg.port,
+        user: cfg.user,
+        password: cfg.password,
+        database: cfg.database || undefined,
         connectTimeout: 5000,
         dateStrings: true
       });
 
-      let query = `SELECT * FROM \`${table}\``;
+      let query = `SELECT * FROM \`${safeTable}\``;
       const params: any[] = [];
 
-      if (table.toLowerCase() === 'stationlist') {
+      if (safeTable.toLowerCase() === 'stationlist') {
         let rows;
         try {
           [rows] = await connection.query(`SELECT * FROM \`stationlist\``);
@@ -168,19 +230,24 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
       }
 
       if (queryOverride && typeof queryOverride === 'string' && queryOverride.trim()) {
-        query = queryOverride.trim();
-      } else if (table === 'validdata' || table === 'validdata2' || table === 'data_vsat5') {
+        const trimmedOverride = queryOverride.trim();
+        if (!/^\s*select\b/i.test(trimmedOverride)) {
+          return res.status(400).json({ success: false, error: "Hanya query SELECT yang diperbolehkan pada menu Import Data." });
+        }
+        query = trimmedOverride;
+      } else if (safeTable === 'validdata' || safeTable === 'validdata2' || safeTable === 'data_vsat5') {
         // Syntax MySQL dinamis cepat menggunakan clustered B-Tree primary key recID
-        const stCode = getStationCode(station);
+        const stCode = getStationCode(station).replace(/[^a-zA-Z0-9_-]/g, '') || '20';
         const startDigits = formatTo14Digits(startDate, false);
         const endDigits = formatTo14Digits(endDate, true);
         const startRecId = `${stCode}${startDigits}`;
         const endRecId = `${stCode}${endDigits}`;
 
-        query = `select * FROM ${table} WHERE recID BETWEEN '${startRecId}' AND '${endRecId}' ORDER BY recID ASC`;
+        query = `SELECT * FROM \`${safeTable}\` WHERE recID BETWEEN ? AND ? ORDER BY recID ASC`;
+        params.push(startRecId, endRecId);
       }
 
-      console.log(`[DB Connect] Menjalankan query (${table}): ${query}`);
+      console.log(`[DB Connect] Menjalankan query (${safeTable})`);
       
       try {
         const [rows] = await connection.query(query, params);
@@ -193,10 +260,10 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
                           queryErr.errno === 144;
 
         if (isCrashed) {
-          console.warn(`[Auto-Repair] Table '${table}' is marked as crashed (${queryErr.message}). Menjalankan REPAIR TABLE otomatis...`);
+          console.warn(`[Auto-Repair] Table '${safeTable}' is marked as crashed (${queryErr.message}). Menjalankan REPAIR TABLE otomatis...`);
           try {
-            const [repairRows]: any = await connection.query(`REPAIR TABLE \`${table}\` EXTENDED`);
-            console.log(`[Auto-Repair] Hasil REPAIR TABLE ${table}:`, repairRows);
+            const [repairRows]: any = await connection.query(`REPAIR TABLE \`${safeTable}\` EXTENDED`);
+            console.log(`[Auto-Repair] Hasil REPAIR TABLE ${safeTable}:`, repairRows);
 
             // Coba query ulang setelah perbaikan
             const [retryRows] = await connection.query(query, params);
@@ -204,16 +271,16 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
               success: true,
               data: retryRows,
               autoRepaired: true,
-              repairNotice: `Tabel '${table}' sebelumnya corrupt (marked as crashed), tetapi telah otomatis diperbaiki menggunakan 'REPAIR TABLE \`${table}\` EXTENDED' dan data berhasil ditarik!`,
+              repairNotice: `Tabel '${safeTable}' sebelumnya corrupt (marked as crashed), tetapi telah otomatis diperbaiki menggunakan 'REPAIR TABLE \`${safeTable}\` EXTENDED' dan data berhasil ditarik!`,
               repairDetails: repairRows
             });
           } catch (repairErr: any) {
-            console.error(`[Auto-Repair] Gagal memperbaiki tabel '${table}' secara otomatis:`, repairErr);
+            console.error(`[Auto-Repair] Gagal memperbaiki tabel '${safeTable}' secara otomatis:`, repairErr);
             return res.json({
               success: false,
-              error: `Tabel '${table}' ditandai crash/rusak: ${queryErr.message}. Upaya auto-repair gagal (${repairErr.message}). Gunakan tombol 'Perbaiki Tabel' di bawah atau jalankan 'REPAIR TABLE ${table} EXTENDED;' di MySQL.`,
+              error: `Tabel '${safeTable}' ditandai crash/rusak: ${queryErr.message}. Upaya auto-repair gagal (${repairErr.message}). Gunakan tombol 'Perbaiki Tabel' di bawah atau jalankan 'REPAIR TABLE ${safeTable} EXTENDED;' di MySQL.`,
               isCrashedTable: true,
-              tableToRepair: table,
+              tableToRepair: safeTable,
               code: queryErr.code
             });
           }
@@ -222,24 +289,24 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
         if (queryErr.code === 'ER_NO_SUCH_TABLE') {
           return res.json({
             success: false,
-            error: `Tabel '${table}' belum ada di basis data '${database || 'bako'}'. Anda dapat membuatnya secara otomatis dengan klik tombol 'Buat Tabel ${table}'.`,
+            error: `Tabel '${safeTable}' belum ada di basis data '${cfg.database}'. Anda dapat membuatnya secara otomatis dengan klik tombol 'Buat Tabel ${safeTable}'.`,
             tableNotFound: true,
-            tableToCreate: table
+            tableToCreate: safeTable
           });
         }
 
         throw queryErr;
       }
     } catch (error: any) {
-      console.warn(`[DB Connect] ${error.code || 'FAIL'}: ${error.message} (${host}:${port})`);
-      const errMsg = formatDbErrorMessage(error, host, port);
+      console.warn(`[DB Connect] ${error.code || 'FAIL'}: ${error.message} (${cfg.host}:${cfg.port})`);
+      const errMsg = formatDbErrorMessage(error, cfg.host, cfg.port);
       const isCrashed = (error.message || '').toLowerCase().includes('marked as crashed') || error.errno === 145 || error.errno === 1194;
       res.json({ 
         success: false, 
         error: errMsg, 
         code: error.code,
         isCrashedTable: isCrashed,
-        tableToRepair: table
+        tableToRepair: safeTable
       });
     } finally {
       if (connection) {
@@ -250,20 +317,25 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
 
   // API POST route to repair a crashed MyISAM table (e.g. validdata, validdata2, data_vsat5)
   app.post("/api/db/repair", async (req, res) => {
-    const { host, port, user, password, database, table, mode } = req.body;
+    const { table, mode } = req.body;
+    const cfg = resolveDbConfig(req.body);
+    const configError = validateDbConfig(cfg);
+    if (configError) {
+      return res.json({ success: false, error: configError, code: 'ENV_NOT_CONFIGURED' });
+    }
     let connection;
     try {
       connection = await mysql.createConnection({
-        host,
-        port: parseInt(port, 10) || 3306,
-        user: user || 'root',
-        password: password || '',
-        database: database || undefined,
+        host: cfg.host,
+        port: cfg.port,
+        user: cfg.user,
+        password: cfg.password,
+        database: cfg.database || undefined,
         connectTimeout: 8000,
         dateStrings: true
       });
 
-      const targetTable = table || 'validdata';
+      const targetTable = sanitizeTableName(table, 'validdata');
       let repairSql = `REPAIR TABLE \`${targetTable}\` EXTENDED`;
       if (mode === 'quick') {
         repairSql = `REPAIR TABLE \`${targetTable}\` QUICK`;
@@ -291,7 +363,7 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
       });
     } catch (error: any) {
       console.error(`[DB Repair Error]:`, error);
-      const errMsg = formatDbErrorMessage(error, host, port);
+      const errMsg = formatDbErrorMessage(error, cfg.host, cfg.port);
       res.json({ success: false, error: errMsg, code: error.code });
     } finally {
       if (connection) {
@@ -302,20 +374,25 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
 
   // API POST route to create table structure for validdata or validdata2 if missing
   app.post("/api/db/create-table", async (req, res) => {
-    const { host, port, user, password, database, table } = req.body;
+    const { table } = req.body;
+    const cfg = resolveDbConfig(req.body);
+    const configError = validateDbConfig(cfg);
+    if (configError) {
+      return res.json({ success: false, error: configError, code: 'ENV_NOT_CONFIGURED' });
+    }
     let connection;
     try {
       connection = await mysql.createConnection({
-        host,
-        port: parseInt(port, 10) || 3306,
-        user: user || 'root',
-        password: password || '',
-        database: database || undefined,
+        host: cfg.host,
+        port: cfg.port,
+        user: cfg.user,
+        password: cfg.password,
+        database: cfg.database || undefined,
         connectTimeout: 8000,
         dateStrings: true
       });
 
-      const targetTable = (table && /^[a-zA-Z0-9_]+$/.test(table)) ? table : 'validdata2';
+      const targetTable = sanitizeTableName(table, 'validdata2');
       if (targetTable === 'validdata') {
         await connection.query(`
           CREATE TABLE IF NOT EXISTS \`validdata\` (
@@ -356,11 +433,11 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
 
       res.json({ 
         success: true, 
-        message: `Tabel '${targetTable}' berhasil dibuat di database '${database || 'bako'}'.` 
+        message: `Tabel '${targetTable}' berhasil dibuat di database '${cfg.database}'.` 
       });
     } catch (error: any) {
       console.error(`[DB Create Table Error]:`, error);
-      const errMsg = formatDbErrorMessage(error, host, port);
+      const errMsg = formatDbErrorMessage(error, cfg.host, cfg.port);
       res.json({ success: false, error: errMsg, code: error.code });
     } finally {
       if (connection) {
@@ -370,15 +447,20 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
   });
   
   app.post("/api/db/query", async (req, res) => {
-    const { host, port, user, password, database, query, params } = req.body;
+    const { query, params } = req.body;
+    const cfg = resolveDbConfig(req.body);
+    const configError = validateDbConfig(cfg);
+    if (configError) {
+      return res.json({ success: false, error: configError, code: 'ENV_NOT_CONFIGURED' });
+    }
     let connection;
     try {
       connection = await mysql.createConnection({
-        host,
-        port: parseInt(port, 10) || 3306,
-        user: user || 'root',
-        password: password || '',
-        database: database || undefined,
+        host: cfg.host,
+        port: cfg.port,
+        user: cfg.user,
+        password: cfg.password,
+        database: cfg.database || undefined,
         connectTimeout: 5000,
         dateStrings: true
       });
@@ -386,8 +468,8 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
       const [rows] = await connection.execute(query, params || []);
       res.json({ success: true, data: rows });
     } catch (error: any) {
-      console.warn(`[DB Query] ${error.code || 'FAIL'}: ${error.message} (${host}:${port})`);
-      const errMsg = formatDbErrorMessage(error, host, port);
+      console.warn(`[DB Query] ${error.code || 'FAIL'}: ${error.message} (${cfg.host}:${cfg.port})`);
+      const errMsg = formatDbErrorMessage(error, cfg.host, cfg.port);
       res.json({ success: false, error: errMsg, code: error.code });
     } finally {
       if (connection) {
@@ -398,16 +480,21 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
 
   // API POST route to inspect table columns (DESCRIBE)
   app.post("/api/db/describe", async (req, res) => {
-    const { host, port, user, password, database, table } = req.body;
-    const targetTable = (table && /^[a-zA-Z0-9_]+$/.test(table)) ? table : 'validdata';
+    const { table } = req.body;
+    const cfg = resolveDbConfig(req.body);
+    const configError = validateDbConfig(cfg);
+    if (configError) {
+      return res.json({ success: false, error: configError, code: 'ENV_NOT_CONFIGURED' });
+    }
+    const targetTable = sanitizeTableName(table, 'validdata');
     let connection;
     try {
       connection = await mysql.createConnection({
-        host,
-        port: parseInt(port, 10) || 3306,
-        user: user || 'root',
-        password: password ?? '',
-        database: database || 'bako',
+        host: cfg.host,
+        port: cfg.port,
+        user: cfg.user,
+        password: cfg.password,
+        database: cfg.database,
         connectTimeout: 5000,
         dateStrings: true
       });
@@ -417,7 +504,7 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
       if (error.code === 'ER_NO_SUCH_TABLE') {
         return res.json({ success: true, exists: false, table: targetTable, columns: [] });
       }
-      const errMsg = formatDbErrorMessage(error, host, port);
+      const errMsg = formatDbErrorMessage(error, cfg.host, cfg.port);
       res.json({ success: false, error: errMsg, code: error.code });
     } finally {
       if (connection) {
@@ -428,16 +515,21 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
 
   // API POST route to directly export dataset to validdata or validdata2 table
   app.post("/api/db/export-validdata2", async (req, res) => {
-    const { host, port, user, password, database, sqlStatements, autoCreateTable, targetTable } = req.body;
+    const { sqlStatements, autoCreateTable, targetTable } = req.body;
+    const cfg = resolveDbConfig(req.body);
+    const configError = validateDbConfig(cfg);
+    if (configError) {
+      return res.status(400).json({ success: false, error: configError, code: 'ENV_NOT_CONFIGURED' });
+    }
     const safeTable = targetTable === 'validdata' ? 'validdata' : 'validdata2';
     let connection;
     try {
       connection = await mysql.createConnection({
-        host,
-        port: parseInt(port, 10) || 3306,
-        user: user || 'root',
-        password: password ?? '',
-        database: database || 'bako',
+        host: cfg.host,
+        port: cfg.port,
+        user: cfg.user,
+        password: cfg.password,
+        database: cfg.database,
         connectTimeout: 8000,
         multipleStatements: true,
         dateStrings: true
@@ -496,12 +588,12 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
         executedCount++;
       }
 
-      res.json({ success: true, message: `Data berhasil diekspor langsung ke tabel ${safeTable} dalam database ${database || 'bako'}.`, executedStatements: executedCount, targetTable: safeTable });
+      res.json({ success: true, message: `Data berhasil diekspor langsung ke tabel ${safeTable} dalam database ${cfg.database}.`, executedStatements: executedCount, targetTable: safeTable });
     } catch (error: any) {
       console.error("Export to validdata2 error:", error);
       let errMsg = error.message;
       if (error.code === 'ETIMEDOUT') {
-        errMsg = `Koneksi timeout (ETIMEDOUT). Pastikan database di ${host}:${port} dapat diakses dari server.`;
+        errMsg = `Koneksi timeout (ETIMEDOUT). Pastikan database di ${cfg.host}:${cfg.port} dapat diakses dari server.`;
       }
       res.status(500).json({ success: false, error: errMsg });
     } finally {

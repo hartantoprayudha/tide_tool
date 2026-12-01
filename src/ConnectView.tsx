@@ -47,13 +47,12 @@ export default function ConnectView({
 }: { 
   onDataLoaded: (data: any[], selectedSensorName?: string) => void, 
   onStationMetaLoaded: (name: string, lat: string, lon: string, stationId?: string) => void,
-  onConnectionChange?: (isConnected: boolean, creds: { host: string, port: string, user: string, database: string, password?: string }) => void
+  onConnectionChange?: (isConnected: boolean, creds: { host: string, port: string }) => void
 }) {
-  const [host, setHost] = useState('10.10.140.19');
+  const [host, setHost] = useState('');
   const [port, setPort] = useState('3306');
-  const [user, setUser] = useState('root');
-  const [password, setPassword] = useState('');
-  const [database, setDatabase] = useState('bako');
+  const [envDefaultHost, setEnvDefaultHost] = useState('');
+  const [envDefaultPort, setEnvDefaultPort] = useState('3306');
   
   const [selectedTable, setSelectedTable] = useState('validdata');
   const [stationQuery, setStationQuery] = useState('0020BLPP02');
@@ -123,17 +122,39 @@ export default function ConnectView({
     };
     window.addEventListener('tide_stations_updated', handleStationsUpdated);
 
+    let hasSavedHost = false;
     const saved = localStorage.getItem('tide_db_credentials');
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        if (parsed.host) setHost(parsed.host);
-        if (parsed.port) setPort(parsed.port);
-        if (parsed.user) setUser(parsed.user);
-        if (parsed.password) setPassword(parsed.password);
-        if (parsed.database) setDatabase(parsed.database);
+        if (parsed.host) {
+          setHost(String(parsed.host));
+          hasSavedHost = true;
+        }
+        if (parsed.port) setPort(String(parsed.port));
+        // Bersihkan kredensial sensitif lama dari localStorage jika pernah tersimpan
+        if ('user' in parsed || 'password' in parsed || 'database' in parsed) {
+          localStorage.setItem('tide_db_credentials', JSON.stringify({
+            host: parsed.host || '',
+            port: parsed.port || '3306'
+          }));
+        }
       } catch (e) {}
     }
+
+    fetch('/api/db/config')
+      .then(res => res.json())
+      .then(cfg => {
+        if (cfg && cfg.success) {
+          if (cfg.host) setEnvDefaultHost(String(cfg.host));
+          if (cfg.port) setEnvDefaultPort(String(cfg.port));
+          if (!hasSavedHost && cfg.host) {
+            setHost(String(cfg.host));
+            if (cfg.port) setPort(String(cfg.port));
+          }
+        }
+      })
+      .catch(() => {});
 
     return () => {
       window.removeEventListener('tide_stations_updated', handleStationsUpdated);
@@ -255,7 +276,7 @@ export default function ConnectView({
   };
 
   const saveCredentials = () => {
-    localStorage.setItem('tide_db_credentials', JSON.stringify({ host, port, user, password, database }));
+    localStorage.setItem('tide_db_credentials', JSON.stringify({ host, port }));
   };
 
   const handleTestConnection = async () => {
@@ -268,20 +289,24 @@ export default function ConnectView({
       const res = await fetch('/api/db/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ host, port, user, password, database })
+        body: JSON.stringify({ host, port })
       });
       const data = await res.json();
       if (data.success) {
+        const effectiveHost = data.host || host;
+        const effectivePort = data.port || port;
+        if (effectiveHost && !host) setHost(effectiveHost);
+        if (effectivePort && !port) setPort(effectivePort);
         setConnStatus('success');
         setError('');
         localStorage.setItem('tide_db_connected', 'true');
-        onConnectionChange?.(true, { host, port, user, database, password });
+        onConnectionChange?.(true, { host: effectiveHost, port: effectivePort });
         
         try {
           const stationRes = await fetch('/api/db/connect', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ host, port, user, password, database, table: 'stationlist', limit: 1000 })
+            body: JSON.stringify({ host: effectiveHost, port: effectivePort, table: 'stationlist', limit: 1000 })
           });
           const stationData = await stationRes.json();
           if (stationData.success && Array.isArray(stationData.data)) {
@@ -328,7 +353,7 @@ export default function ConnectView({
         const stationRes = await fetch('/api/db/connect', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ host, port, user, password, database, table: 'stationlist', limit: 1000 })
+          body: JSON.stringify({ host, port, table: 'stationlist', limit: 1000 })
         });
         const stationData = await stationRes.json();
         if (stationData.success && Array.isArray(stationData.data)) {
@@ -346,16 +371,16 @@ export default function ConnectView({
         console.warn("Could not fetch station list:", e);
       }
 
-      // Then fetch actual data
-      const queryOverride = (selectedTable === 'validdata' || selectedTable === 'validdata2' || selectedTable === 'data_vsat5') 
-        ? currentValidDataQuery 
+      // Then fetch actual data (only pass queryOverride when user explicitly edits custom SQL)
+      const queryOverride = (isCustomQuery && customQueryText.trim())
+        ? customQueryText.trim()
         : undefined;
 
       const res = await fetch('/api/db/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 
-            host, port, user, password, database, 
+            host, port, 
             table: selectedTable,
             station: stationQuery,
             startDate: formattedStart,
@@ -368,7 +393,7 @@ export default function ConnectView({
       
       if (data.success) {
         localStorage.setItem('tide_db_connected', 'true');
-        onConnectionChange?.(true, { host, port, user, database, password });
+        onConnectionChange?.(true, { host, port });
         setIsCrashedError(false);
         setTableNotFound(false);
 
@@ -518,9 +543,6 @@ export default function ConnectView({
         body: JSON.stringify({
           host,
           port,
-          user,
-          password,
-          database,
           table: tableToRepair,
           mode
         })
@@ -560,9 +582,6 @@ export default function ConnectView({
         body: JSON.stringify({
           host,
           port,
-          user,
-          password,
-          database,
           table: targetTable
         })
       });
@@ -570,7 +589,7 @@ export default function ConnectView({
       const data = await res.json();
       if (data.success) {
         setTableNotFound(false);
-        setSuccessMsg(data.message || `Tabel '${targetTable}' berhasil dibuat di basis data ${database || 'bako'}.`);
+        setSuccessMsg(data.message || `Tabel '${targetTable}' berhasil dibuat di basis data.`);
         setTimeout(() => {
           handleFetchData();
         }, 800);
@@ -640,7 +659,7 @@ export default function ConnectView({
                   type="text" 
                   value={host} 
                   onChange={e => setHost(e.target.value)} 
-                  placeholder="e.g. 10.10.140.19 atau localhost atau domain.com"
+                  placeholder="e.g. localhost atau IP / domain server MySQL"
                   className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 text-sm font-mono text-slate-700 outline-none focus:bg-white focus:border-sky-500 focus:ring-2 focus:ring-sky-100 transition-all placeholder:text-slate-400" 
                 />
               </div>
@@ -684,13 +703,18 @@ export default function ConnectView({
                 >
                   127.0.0.1
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setHost('10.10.140.19')}
-                  className={`px-2.5 py-1 rounded text-xs font-mono font-bold transition border ${host === '10.10.140.19' ? 'bg-sky-600 text-white border-sky-600' : 'bg-white hover:bg-sky-100 text-sky-700 border-sky-200'}`}
-                >
-                  10.10.140.19
-                </button>
+                {envDefaultHost && envDefaultHost !== 'localhost' && envDefaultHost !== '127.0.0.1' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHost(envDefaultHost);
+                      if (envDefaultPort) setPort(envDefaultPort);
+                    }}
+                    className={`px-2.5 py-1 rounded text-xs font-mono font-bold transition border ${host === envDefaultHost ? 'bg-sky-600 text-white border-sky-600' : 'bg-white hover:bg-sky-100 text-sky-700 border-sky-200'}`}
+                  >
+                    Default (.env)
+                  </button>
+                )}
               </div>
             </div>
           ) : isPrivateHost(host) && (
@@ -1153,13 +1177,13 @@ export default function ConnectView({
                         <div>
                           <span className="font-bold text-slate-700 block mb-1">Via phpMyAdmin / HeidiSQL / MySQL Console:</span>
                           <code className="block font-mono bg-slate-100 text-slate-800 p-1.5 rounded select-all text-[10.5px]">
-                            USE {database || 'bako'};<br />
+                            USE &lt;nama_database&gt;;<br />
                             REPAIR TABLE {selectedTable} EXTENDED;
                           </code>
                         </div>
                         <button
                           type="button"
-                          onClick={() => copyToClipboard(`USE ${database || 'bako'};\nREPAIR TABLE ${selectedTable} EXTENDED;`, 'sql')}
+                          onClick={() => copyToClipboard(`USE <nama_database>;\nREPAIR TABLE ${selectedTable} EXTENDED;`, 'sql')}
                           className="mt-2 text-[10px] font-bold text-sky-700 hover:text-sky-900 inline-flex items-center gap-1 self-end"
                         >
                           {copiedCmd === 'sql' ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
@@ -1172,12 +1196,12 @@ export default function ConnectView({
                         <div>
                           <span className="font-bold text-slate-700 block mb-1">Via Windows Command Prompt (myisamchk):</span>
                           <code className="block font-mono bg-slate-100 text-slate-800 p-1.5 rounded select-all text-[10.5px]">
-                            myisamchk -r -v "C:\xampp\mysql\data\{database || 'bako'}\{selectedTable}.MYI"
+                            myisamchk -r -v "C:\xampp\mysql\data\&lt;nama_database&gt;\{selectedTable}.MYI"
                           </code>
                         </div>
                         <button
                           type="button"
-                          onClick={() => copyToClipboard(`myisamchk -r -v "C:\\xampp\\mysql\\data\\${database || 'bako'}\\${selectedTable}.MYI"`, 'cli')}
+                          onClick={() => copyToClipboard(`myisamchk -r -v "C:\\xampp\\mysql\\data\\<nama_database>\\${selectedTable}.MYI"`, 'cli')}
                           className="mt-2 text-[10px] font-bold text-sky-700 hover:text-sky-900 inline-flex items-center gap-1 self-end"
                         >
                           {copiedCmd === 'cli' ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}

@@ -4367,11 +4367,17 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
 
   const getSavedDbCredentials = () => {
     const saved = localStorage.getItem('tide_db_credentials');
-    let creds = { host: '10.10.140.19', port: '3306', user: 'root', password: 'r00t', database: 'bako' };
+    let endpoint = { host: '', port: '3306' };
     if (saved) {
-      try { creds = { ...creds, ...JSON.parse(saved) }; } catch (e) {}
+      try {
+        const parsed = JSON.parse(saved);
+        endpoint = {
+          host: parsed?.host ? String(parsed.host) : '',
+          port: parsed?.port ? String(parsed.port) : '3306'
+        };
+      } catch (e) {}
     }
-    return creds;
+    return endpoint;
   };
 
   const fetchTargetTableSchema = async (tableName: 'validdata' | 'validdata2', credsOverride?: any) => {
@@ -4382,11 +4388,8 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          host: creds.host,
-          port: creds.port,
-          user: creds.user,
-          password: creds.password ?? '',
-          database: creds.database,
+          host: creds.host || undefined,
+          port: creds.port || undefined,
           table: tableName
         })
       });
@@ -4416,18 +4419,20 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          host: creds.host,
-          port: creds.port,
-          user: creds.user,
-          password: creds.password,
-          database: creds.database
+          host: creds.host || undefined,
+          port: creds.port || undefined
         })
       });
       const data = await res.json();
       if (data.success) {
+        const effectiveCreds = {
+          host: data.host || creds.host || '',
+          port: data.port || creds.port || '3306'
+        };
+        setDbCredentials(effectiveCreds);
         setIsDbConnected(true);
         localStorage.setItem('tide_db_connected', 'true');
-        fetchTargetTableSchema(targetTableToDescribe || dbTargetTable, creds);
+        fetchTargetTableSchema(targetTableToDescribe || dbTargetTable, effectiveCreds);
         return true;
       } else {
         setIsDbConnected(false);
@@ -4942,17 +4947,15 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
       }
 
       const batchSize = 20;
+      let lastServerMsg = '';
       for (let i = 0; i < sqlStatements.length; i += batchSize) {
         const batch = sqlStatements.slice(i, i + batchSize);
         const res = await fetch('/api/db/export-validdata2', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            host: creds.host || '10.10.140.19',
-            port: creds.port || '3306',
-            user: creds.user || 'root',
-            password: creds.password ?? '',
-            database: creds.database || 'bako',
+            host: creds.host || undefined,
+            port: creds.port || undefined,
             targetTable: dbTargetTable,
             autoCreateTable: i === 0,
             sqlStatements: batch
@@ -4973,6 +4976,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
           setDirectExportError(data?.error || `Gagal mengekspor data ke database MySQL (HTTP ${res.status}).`);
           return;
         }
+        if (data?.message) lastServerMsg = data.message;
       }
 
       let totalCount = records.length;
@@ -4988,7 +4992,10 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
         }
         totalCount = filtered.length;
       }
-      setDirectExportSuccess(`Berhasil mengekspor ${totalCount.toLocaleString()} baris data ke tabel ${dbTargetTable} dalam database ${creds.database || 'bako'} (Server: ${creds.host || '10.10.140.19'})!`);
+      setDirectExportSuccess(
+        `Berhasil mengekspor ${totalCount.toLocaleString()} baris data ke tabel ${dbTargetTable}` +
+        (creds.host ? ` (Server: ${creds.host})` : '!')
+      );
     } catch (err: any) {
       setDirectExportError(err.message || 'Terjadi kesalahan jaringan atau server saat mengekspor ke database.');
     } finally {
@@ -6508,7 +6515,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
                           <span className="px-2 py-0.5 text-[9px] bg-emerald-200 text-emerald-900 rounded-full font-mono font-black tracking-wide">ONLINE</span>
                         </div>
                         <div className="text-[10px] text-emerald-700 font-mono mt-0.5">
-                          Host: <span className="font-bold">{dbCredentials?.host || '10.10.140.19'}:{dbCredentials?.port || '3306'}</span> &bull; Tabel: <span className="font-bold">{dbTargetTable}</span>
+                          Host: <span className="font-bold">{dbCredentials?.host || 'Server .env'}:{dbCredentials?.port || '3306'}</span> &bull; Tabel: <span className="font-bold">{dbTargetTable}</span>
                         </div>
                       </div>
                     </div>
