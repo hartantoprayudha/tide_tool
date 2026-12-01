@@ -864,6 +864,7 @@ export default function App() {
   const [dataLengthWarning, setDataLengthWarning] = useState<string | null>(null);
   const [autoDiagnostics, setAutoDiagnostics] = useState<{ rayleighPassed: number, totalTested: number, snrPassed: number } | null>(null);
   const [chartTitle, setChartTitle] = useState("");
+  const [sessionDbCreds, setSessionDbCreds] = useState<any>(null);
 
   const handleSelectStation = (station: { id: string; StationID?: string; name: string; lat: number | string; lon: number | string }) => {
     const resolvedId = String(station.StationID || station.id || "").trim();
@@ -3597,6 +3598,9 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                       setStationLat(resolvedLat);
                       setStationLon(resolvedLon);
                   }}
+                  onConnectionChange={(_isConnected, creds) => {
+                      setSessionDbCreds(creds);
+                  }}
                 />
             )}
             {activeTab === 'dashboard' && records.length > 0 && (
@@ -3607,6 +3611,7 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                     datums={datums} 
                     title={chartTitle}
                     stationId={stationId}
+                    sessionDbCreds={sessionDbCreds}
                     availableSensors={availableSensors}
                     selectedSensor={selectedSensor}
                     onNavigateToConnect={() => setActiveTab('connect')}
@@ -4227,7 +4232,7 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
 
 // --- SUB-VIEWS ---
 
-function DashboardView({ records, z0, trend, datums, title, stationId, availableSensors, selectedSensor, onSelectSensor, onNavigateToValidate, onNavigateToConnect, rawData, validCache, runAnalysis, setRecords, visibleSensors, setVisibleSensors, modifiers, setModifiers, verticalOffset, setVerticalOffset, timeOffset, setTimeOffset, onReset, isDeTiding, setIsDeTiding, combinationSettings, setCombinationSettings, setShowCombinationModal, interpolationSettings, setInterpolationSettings, runInterpolation }: any) {
+function DashboardView({ records, z0, trend, datums, title, stationId, sessionDbCreds, availableSensors, selectedSensor, onSelectSensor, onNavigateToValidate, onNavigateToConnect, rawData, validCache, runAnalysis, setRecords, visibleSensors, setVisibleSensors, modifiers, setModifiers, verticalOffset, setVerticalOffset, timeOffset, setTimeOffset, onReset, isDeTiding, setIsDeTiding, combinationSettings, setCombinationSettings, setShowCombinationModal, interpolationSettings, setInterpolationSettings, runInterpolation }: any) {
   const [isControlsOpen, setIsControlsOpen] = useState(true);
   const [isExporting, setIsExporting] = useState(false);
   const chartRef = useRef<HTMLDivElement>(null);
@@ -4367,7 +4372,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
 
   const getSavedDbCredentials = () => {
     const saved = localStorage.getItem('tide_db_credentials');
-    let endpoint = { host: '', port: '3306' };
+    let endpoint: any = { host: '', port: '3306' };
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
@@ -4377,8 +4382,26 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
         };
       } catch (e) {}
     }
+    if (sessionDbCreds) {
+      return {
+        ...endpoint,
+        ...(sessionDbCreds.host ? { host: sessionDbCreds.host } : {}),
+        ...(sessionDbCreds.port ? { port: sessionDbCreds.port } : {}),
+        ...(sessionDbCreds.user ? { user: sessionDbCreds.user } : {}),
+        ...(sessionDbCreds.password ? { password: sessionDbCreds.password } : {}),
+        ...(sessionDbCreds.database ? { database: sessionDbCreds.database } : {})
+      };
+    }
     return endpoint;
   };
+
+  const buildSessionPayload = (creds: any) => ({
+    host: creds?.host || undefined,
+    port: creds?.port || undefined,
+    ...(creds?.user ? { user: creds.user } : {}),
+    ...((creds?.user && typeof creds?.password === 'string') || creds?.password ? { password: creds.password } : {}),
+    ...(creds?.database ? { database: creds.database } : {})
+  });
 
   const fetchTargetTableSchema = async (tableName: 'validdata' | 'validdata2', credsOverride?: any) => {
     const creds = credsOverride || dbCredentials || getSavedDbCredentials();
@@ -4388,8 +4411,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          host: creds.host || undefined,
-          port: creds.port || undefined,
+          ...buildSessionPayload(creds),
           table: tableName
         })
       });
@@ -4418,14 +4440,12 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
       const res = await fetch('/api/db/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          host: creds.host || undefined,
-          port: creds.port || undefined
-        })
+        body: JSON.stringify(buildSessionPayload(creds))
       });
       const data = await res.json();
       if (data.success) {
         const effectiveCreds = {
+          ...creds,
           host: data.host || creds.host || '',
           port: data.port || creds.port || '3306'
         };
@@ -4954,8 +4974,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, available
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            host: creds.host || undefined,
-            port: creds.port || undefined,
+            ...buildSessionPayload(creds),
             targetTable: dbTargetTable,
             autoCreateTable: i === 0,
             sqlStatements: batch

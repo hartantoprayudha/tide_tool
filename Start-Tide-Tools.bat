@@ -19,20 +19,29 @@ if %errorlevel% neq 0 (
 
 echo [V] Node.js terdeteksi.
 echo.
-echo Sedang menginstal dependensi... ^(Harap tunggu beberapa saat^)
-call npm install
-
-if %errorlevel% neq 0 (
+if not exist "node_modules" (
+    echo Sedang menginstal dependensi... ^(Harap tunggu beberapa saat^)
+    call npm install
+    if errorlevel 1 (
+        echo.
+        echo [X] ERROR: Gagal menginstal dependensi aplikasi! 
+        echo Pastikan komputer terhubung ke internet untuk instalasi awal.
+        echo.
+        pause
+        exit /b
+    )
     echo.
-    echo [X] ERROR: Gagal menginstal dependensi aplikasi! 
-    echo Pastikan komputer terhubung ke internet.
-    echo.
-    pause
-    exit /b
+    echo [V] Instalasi selesai!
+) else (
+    echo [V] Dependensi ^(node_modules^) sudah tersedia. Melewati instalasi online.
 )
 
-echo.
-echo [V] Instalasi selesai!
+if not exist ".env" (
+    echo.
+    echo [!] Catatan: File .env belum ditemukan.
+    echo     Untuk koneksi MySQL otomatis, salin .env.example menjadi .env atau isi kredensial di Panel Connect.
+)
+
 echo ===================================================
 echo Memulai Local Server BIG Tidal Analysis...
 echo Bersiap membuka browser secara otomatis...

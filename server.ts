@@ -1,10 +1,22 @@
-import "dotenv/config";
+import dotenv from "dotenv";
+import fs from "fs";
 import express from "express";
 import { createServer as createViteServer } from "vite";
 import path from "path";
 import mysql from "mysql2/promise";
 import cors from "cors";
 import { ProxyAgent, setGlobalDispatcher } from "undici";
+
+const envCandidates = [
+  path.resolve(process.cwd(), ".env"),
+  path.resolve(process.cwd(), "..", ".env"),
+];
+for (const envPath of envCandidates) {
+  if (fs.existsSync(envPath)) {
+    dotenv.config({ path: envPath });
+    break;
+  }
+}
 
 // Configure proxy for native fetch if environment variables are set
 const proxyUrl = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy;
@@ -65,12 +77,15 @@ function resolveDbConfig(body: any = {}) {
     ? String(body.port).trim()
     : (process.env.DB_PORT || '3306').trim();
   const port = parseInt(rawPort, 10) || 3306;
-  const user = (typeof body?.user === 'string' && body.user.trim())
+  const hasExplicitUser = typeof body?.user === 'string' && body.user.trim().length > 0;
+  const user = hasExplicitUser
     ? body.user.trim()
     : (process.env.DB_USER || '').trim();
-  const password = (typeof body?.password === 'string' && body.password.length > 0)
+  const password = (hasExplicitUser && typeof body?.password === 'string')
     ? body.password
-    : (process.env.DB_PASSWORD ?? '');
+    : ((typeof body?.password === 'string' && body.password.length > 0)
+      ? body.password
+      : (process.env.DB_PASSWORD ?? ''));
   const database = (typeof body?.database === 'string' && body.database.trim())
     ? body.database.trim()
     : (process.env.DB_NAME || '').trim();
@@ -78,9 +93,9 @@ function resolveDbConfig(body: any = {}) {
 }
 
 function validateDbConfig(cfg: ReturnType<typeof resolveDbConfig>): string | null {
-  if (!cfg.host) return "Alamat host MySQL belum dikonfigurasi. Isi Alamat Host di Panel Connect atau atur DB_HOST di file .env.";
-  if (!cfg.user) return "Kredensial DB_USER belum dikonfigurasi di file .env.";
-  if (!cfg.database) return "Nama database DB_NAME belum dikonfigurasi di file .env.";
+  if (!cfg.host) return "Alamat host MySQL belum diisi. Isi Alamat Host di Panel Connect atau atur DB_HOST di file .env.";
+  if (!cfg.user) return "Kredensial DB_USER belum dikonfigurasi di file .env. Silakan atur DB_USER di file .env atau masukkan User MySQL langsung di Panel Connect.";
+  if (!cfg.database) return "Nama database DB_NAME belum dikonfigurasi di file .env. Silakan atur DB_NAME di file .env atau masukkan Nama Database langsung di Panel Connect.";
   return null;
 }
 

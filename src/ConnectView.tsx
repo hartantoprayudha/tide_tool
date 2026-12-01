@@ -47,12 +47,17 @@ export default function ConnectView({
 }: { 
   onDataLoaded: (data: any[], selectedSensorName?: string) => void, 
   onStationMetaLoaded: (name: string, lat: string, lon: string, stationId?: string) => void,
-  onConnectionChange?: (isConnected: boolean, creds: { host: string, port: string }) => void
+  onConnectionChange?: (isConnected: boolean, creds: { host: string, port: string, user?: string, password?: string, database?: string }) => void
 }) {
   const [host, setHost] = useState('');
   const [port, setPort] = useState('3306');
   const [envDefaultHost, setEnvDefaultHost] = useState('');
   const [envDefaultPort, setEnvDefaultPort] = useState('3306');
+  const [envConfigured, setEnvConfigured] = useState<boolean | null>(null);
+  const [showManualCreds, setShowManualCreds] = useState(false);
+  const [sessionDatabase, setSessionDatabase] = useState('');
+  const [sessionUser, setSessionUser] = useState('');
+  const [sessionPassword, setSessionPassword] = useState('');
   
   const [selectedTable, setSelectedTable] = useState('validdata');
   const [stationQuery, setStationQuery] = useState('0020BLPP02');
@@ -146,6 +151,10 @@ export default function ConnectView({
       .then(res => res.json())
       .then(cfg => {
         if (cfg && cfg.success) {
+          setEnvConfigured(Boolean(cfg.configured));
+          if (!cfg.configured) {
+            setShowManualCreds(true);
+          }
           if (cfg.host) setEnvDefaultHost(String(cfg.host));
           if (cfg.port) setEnvDefaultPort(String(cfg.port));
           if (!hasSavedHost && cfg.host) {
@@ -279,6 +288,17 @@ export default function ConnectView({
     localStorage.setItem('tide_db_credentials', JSON.stringify({ host, port }));
   };
 
+  const buildAuthPayload = (targetHost = host, targetPort = port) => {
+    const hasManualCreds = Boolean(sessionUser.trim() || sessionDatabase.trim() || sessionPassword);
+    return {
+      host: targetHost,
+      port: targetPort,
+      ...(sessionUser.trim() ? { user: sessionUser.trim() } : {}),
+      ...(hasManualCreds ? { password: sessionPassword } : {}),
+      ...(sessionDatabase.trim() ? { database: sessionDatabase.trim() } : {})
+    };
+  };
+
   const handleTestConnection = async () => {
     setIsTesting(true);
     setConnStatus('idle');
@@ -289,7 +309,7 @@ export default function ConnectView({
       const res = await fetch('/api/db/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ host, port })
+        body: JSON.stringify(buildAuthPayload())
       });
       const data = await res.json();
       if (data.success) {
@@ -300,13 +320,13 @@ export default function ConnectView({
         setConnStatus('success');
         setError('');
         localStorage.setItem('tide_db_connected', 'true');
-        onConnectionChange?.(true, { host: effectiveHost, port: effectivePort });
+        onConnectionChange?.(true, buildAuthPayload(effectiveHost, effectivePort));
         
         try {
           const stationRes = await fetch('/api/db/connect', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ host: effectiveHost, port: effectivePort, table: 'stationlist', limit: 1000 })
+            body: JSON.stringify({ ...buildAuthPayload(effectiveHost, effectivePort), table: 'stationlist', limit: 1000 })
           });
           const stationData = await stationRes.json();
           if (stationData.success && Array.isArray(stationData.data)) {
@@ -320,6 +340,10 @@ export default function ConnectView({
       } else {
         setConnStatus('error');
         setError(data.error || 'Gagal terhubung ke database.');
+        if (data.code === 'ENV_NOT_CONFIGURED') {
+          setEnvConfigured(false);
+          setShowManualCreds(true);
+        }
       }
     } catch (e: any) {
       setConnStatus('error');
@@ -353,7 +377,7 @@ export default function ConnectView({
         const stationRes = await fetch('/api/db/connect', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ host, port, table: 'stationlist', limit: 1000 })
+          body: JSON.stringify({ ...buildAuthPayload(), table: 'stationlist', limit: 1000 })
         });
         const stationData = await stationRes.json();
         if (stationData.success && Array.isArray(stationData.data)) {
@@ -380,7 +404,7 @@ export default function ConnectView({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 
-            host, port, 
+            ...buildAuthPayload(),
             table: selectedTable,
             station: stationQuery,
             startDate: formattedStart,
@@ -393,7 +417,7 @@ export default function ConnectView({
       
       if (data.success) {
         localStorage.setItem('tide_db_connected', 'true');
-        onConnectionChange?.(true, { host, port });
+        onConnectionChange?.(true, buildAuthPayload());
         setIsCrashedError(false);
         setTableNotFound(false);
 
@@ -516,6 +540,10 @@ export default function ConnectView({
       } else {
         const errMsg = data.error || 'Gagal terhubung ke database.';
         setError(errMsg);
+        if (data.code === 'ENV_NOT_CONFIGURED') {
+          setEnvConfigured(false);
+          setShowManualCreds(true);
+        }
         if (data.isCrashedTable || errMsg.toLowerCase().includes('marked as crashed') || errMsg.toLowerCase().includes('should be repaired')) {
           setIsCrashedError(true);
         }
@@ -541,8 +569,7 @@ export default function ConnectView({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          host,
-          port,
+          ...buildAuthPayload(),
           table: tableToRepair,
           mode
         })
@@ -562,6 +589,10 @@ export default function ConnectView({
         }, 1200);
       } else {
         setError(data.error || `Gagal memperbaiki tabel ${tableToRepair}.`);
+        if (data.code === 'ENV_NOT_CONFIGURED') {
+          setEnvConfigured(false);
+          setShowManualCreds(true);
+        }
       }
     } catch (err: any) {
       setError(err.message || 'Gagal mengirim permintaan perbaikan tabel.');
@@ -580,8 +611,7 @@ export default function ConnectView({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          host,
-          port,
+          ...buildAuthPayload(),
           table: targetTable
         })
       });
@@ -595,6 +625,10 @@ export default function ConnectView({
         }, 800);
       } else {
         setError(data.error || `Gagal membuat tabel ${targetTable}.`);
+        if (data.code === 'ENV_NOT_CONFIGURED') {
+          setEnvConfigured(false);
+          setShowManualCreds(true);
+        }
       }
     } catch (err: any) {
       setError(err.message || 'Gagal mengirim perintah pembuatan tabel.');
@@ -678,6 +712,91 @@ export default function ConnectView({
               />
             </div>
           </div>
+
+          {showManualCreds ? (
+            <div className="mt-4 p-4 rounded-xl bg-amber-50/70 border border-amber-200 space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="text-xs text-amber-900">
+                  <span className="font-bold block">
+                    {envConfigured === false
+                      ? 'File .env belum dikonfigurasi pada mode offline/lokal ini'
+                      : 'Override Kredensial Sesi MySQL'}
+                  </span>
+                  <span className="text-amber-800">
+                    {envConfigured === false
+                      ? 'Salin .env.example menjadi .env (DB_HOST, DB_USER, DB_PASSWORD, DB_NAME), atau isi sementara untuk sesi aktif di bawah ini (tidak disimpan permanen di browser).'
+                      : 'Kosongkan kolom di bawah jika ingin kembali menggunakan kredensial dari file .env.'}
+                  </span>
+                </div>
+                {envConfigured === true && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowManualCreds(false);
+                      setSessionDatabase('');
+                      setSessionUser('');
+                      setSessionPassword('');
+                    }}
+                    className="text-[11px] font-bold text-amber-800 hover:text-amber-950 underline shrink-0"
+                  >
+                    Tutup
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                    Nama Database
+                  </label>
+                  <input
+                    type="text"
+                    value={sessionDatabase}
+                    onChange={e => setSessionDatabase(e.target.value)}
+                    placeholder="Nama database MySQL"
+                    className="w-full bg-white border border-amber-200 rounded-lg px-3 py-2 text-xs font-mono text-slate-700 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                    User MySQL
+                  </label>
+                  <input
+                    type="text"
+                    value={sessionUser}
+                    onChange={e => setSessionUser(e.target.value)}
+                    placeholder="Username MySQL"
+                    className="w-full bg-white border border-amber-200 rounded-lg px-3 py-2 text-xs font-mono text-slate-700 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                    Password
+                  </label>
+                  <input
+                    type="password"
+                    value={sessionPassword}
+                    onChange={e => setSessionPassword(e.target.value)}
+                    placeholder="Password (kosongkan jika tidak ada)"
+                    className="w-full bg-white border border-amber-200 rounded-lg px-3 py-2 text-xs font-mono text-slate-700 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+                  />
+                </div>
+              </div>
+            </div>
+          ) : envConfigured === true && (
+            <div className="mt-3 flex items-center justify-between text-[11px] text-slate-500 px-1">
+              <span className="inline-flex items-center gap-1.5 text-emerald-700 font-medium">
+                <ShieldCheck size={14} />
+                Kredensial user, password &amp; database dimuat aman dari file <code className="font-mono">.env</code> server.
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowManualCreds(true)}
+                className="text-sky-700 hover:text-sky-900 font-semibold underline cursor-pointer"
+              >
+                Gunakan kredensial sesi lain
+              </button>
+            </div>
+          )}
 
           {isLocalhostApp ? (
             <div className="mt-4 p-3.5 rounded-xl bg-sky-50 border border-sky-200 text-sky-900 text-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5">
