@@ -42,7 +42,10 @@ import {
   ExternalLink,
   ShieldAlert,
   AlertTriangle,
-  Filter
+  Filter,
+  Scan,
+  Move,
+  Undo2
 } from 'lucide-react';
 import ConnectView from './ConnectView';
 import SummarizeView from './SummarizeView';
@@ -78,6 +81,37 @@ import { jsPDF } from 'jspdf';
 
 // --- UTILS ---
 const MONTH_NAMES_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+interface MarqueeSelectionBox {
+  startX: number;
+  startY: number;
+  curX: number;
+  curY: number;
+  plotLeft: number;
+  plotTop: number;
+  plotWidth: number;
+  plotHeight: number;
+}
+
+const getChartPlotBounds = (container: HTMLElement | null) => {
+  if (!container) return null;
+  const containerRect = container.getBoundingClientRect();
+  const plotEl =
+    container.querySelector('.recharts-cartesian-grid-bg') ||
+    container.querySelector('.recharts-cartesian-grid') ||
+    container.querySelector('svg.recharts-surface');
+  if (!plotEl) return null;
+  const plotRect = plotEl.getBoundingClientRect();
+  if (plotRect.width <= 10 || plotRect.height <= 10) return null;
+  return {
+    left: plotRect.left - containerRect.left,
+    top: plotRect.top - containerRect.top,
+    width: plotRect.width,
+    height: plotRect.height,
+    containerLeft: containerRect.left,
+    containerTop: containerRect.top
+  };
+};
 
 const formatUTC = (date: Date, fmt: string) => {
   if (isNaN(date.getTime())) return "Invalid Date";
@@ -4435,6 +4469,30 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
   const [refAreaLeft, setRefAreaLeft] = useState<string>('');
   const [refAreaRight, setRefAreaRight] = useState<string>('');
   const [zoomDomain, setZoomDomain] = useState<{start: number, end: number} | null>(null);
+  const [yZoomDomain, setYZoomDomain] = useState<{min: number, max: number} | null>(null);
+  const [zoomHistory, setZoomHistory] = useState<Array<{ x: {start: number, end: number} | null, y: {min: number, max: number} | null, vZoom: number }>>([]);
+  const [marqueeBox, setMarqueeBox] = useState<MarqueeSelectionBox | null>(null);
+  const marqueeBoxRef = useRef<MarqueeSelectionBox | null>(null);
+  const [isPanningChart, setIsPanningChart] = useState(false);
+  const panAnchorRef = useRef<{
+    startClientX: number;
+    startClientY: number;
+    plotWidth: number;
+    plotHeight: number;
+    origX: { start: number; end: number };
+    origY: { min: number; max: number } | null;
+    wasYZoomed: boolean;
+  } | null>(null);
+  const latestChartBoundsRef = useRef<{
+    xMin: number;
+    xMax: number;
+    yMin: number;
+    yMax: number;
+    hasY: boolean;
+    zoomDomain: { start: number; end: number } | null;
+    yZoomDomain: { min: number; max: number } | null;
+    vZoom: number;
+  }>({ xMin: 0, xMax: 0, yMin: 0, yMax: 1, hasY: false, zoomDomain: null, yZoomDomain: null, vZoom: 1 });
   const [dragAction, setDragAction] = useState<'zoom' | 'delete' | 'pan'>('zoom');
   const [showDifferences, setShowDifferences] = useState<boolean>(false);
 
@@ -5227,7 +5285,23 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
     setRefAreaRight('');
   };
 
-  const zoomOut = () => setZoomDomain(null);
+  const stepBackZoom = () => {
+    setZoomHistory(prev => {
+      if (!prev.length) return prev;
+      const last = prev[prev.length - 1];
+      setZoomDomain(last.x);
+      setYZoomDomain(last.y);
+      setVZoom(last.vZoom);
+      return prev.slice(0, -1);
+    });
+  };
+
+  const zoomOut = () => {
+    setZoomDomain(null);
+    setYZoomDomain(null);
+    setVZoom(1);
+    setZoomHistory([]);
+  };
 
   const applyPartialOffset = () => {
     if (localOffset === 0) return;
@@ -5434,13 +5508,27 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
   const moonEvents = useMemo(() => getMoonEvents(displayData), [displayData]);
 
   const yDomain = useMemo(() => {
+    if (yZoomDomain) {
+      const center = (yZoomDomain.max + yZoomDomain.min) / 2;
+      const span = (yZoomDomain.max - yZoomDomain.min) / 2;
+      return [
+        center - (span / vZoom),
+        center + (span / vZoom)
+      ];
+    }
     if (!displayData.length) return ['auto', 'auto'];
     
     let min = Number.MAX_VALUE;
     let max = -Number.MAX_VALUE;
     displayData.forEach(d => {
-        if (d.raw < min) min = d.raw;
-        if (d.raw > max) max = d.raw;
+        if (!isNaN(d.raw)) {
+            if (d.raw < min) min = d.raw;
+            if (d.raw > max) max = d.raw;
+        }
+        if (!isNaN(d.filtered)) {
+            if (d.filtered < min) min = d.filtered;
+            if (d.filtered > max) max = d.filtered;
+        }
     });
     if (datums) {
         if (datums.lat < min) min = datums.lat;
@@ -5449,7 +5537,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
     
     if (min === Number.MAX_VALUE) return ['auto', 'auto'];
     
-    const pad = (max - min) * 0.1;
+    const pad = Math.max(0.05, (max - min) * 0.1);
     const boundedMin = min - pad;
     const boundedMax = max + pad;
     
@@ -5460,7 +5548,126 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
         center - (span / vZoom),
         center + (span / vZoom)
     ];
-  }, [displayData, datums, vZoom]);
+  }, [displayData, datums, vZoom, yZoomDomain]);
+
+  latestChartBoundsRef.current = {
+    xMin: zoomDomain ? zoomDomain.start : (records[0]?.timestamp?.getTime() || 0),
+    xMax: zoomDomain ? zoomDomain.end : (records[records.length - 1]?.timestamp?.getTime() || 0),
+    yMin: Array.isArray(yDomain) && typeof yDomain[0] === 'number' ? yDomain[0] : 0,
+    yMax: Array.isArray(yDomain) && typeof yDomain[1] === 'number' ? yDomain[1] : 1,
+    hasY: Array.isArray(yDomain) && typeof yDomain[0] === 'number' && typeof yDomain[1] === 'number',
+    zoomDomain,
+    yZoomDomain,
+    vZoom
+  };
+
+  useEffect(() => {
+    if (!marqueeBox) return;
+    const handleWindowMouseMove = (e: MouseEvent) => {
+      const el = chartScrollRef.current;
+      const box = marqueeBoxRef.current;
+      if (!el || !box) return;
+      const rect = el.getBoundingClientRect();
+      const rawX = e.clientX - rect.left;
+      const rawY = e.clientY - rect.top;
+      const curX = Math.max(box.plotLeft, Math.min(box.plotLeft + box.plotWidth, rawX));
+      const curY = Math.max(box.plotTop, Math.min(box.plotTop + box.plotHeight, rawY));
+      const next = { ...box, curX, curY };
+      marqueeBoxRef.current = next;
+      setMarqueeBox(next);
+    };
+
+    const handleWindowMouseUp = () => {
+      const box = marqueeBoxRef.current;
+      marqueeBoxRef.current = null;
+      setMarqueeBox(null);
+      if (!box) return;
+
+      const left = Math.min(box.startX, box.curX);
+      const right = Math.max(box.startX, box.curX);
+      const top = Math.min(box.startY, box.curY);
+      const bottom = Math.max(box.startY, box.curY);
+      const dx = right - left;
+      const dy = bottom - top;
+      if (dx < 8 && dy < 8) return;
+
+      const bounds = latestChartBoundsRef.current;
+      const fx1 = (left - box.plotLeft) / box.plotWidth;
+      const fx2 = (right - box.plotLeft) / box.plotWidth;
+      const fy1 = (top - box.plotTop) / box.plotHeight;
+      const fy2 = (bottom - box.plotTop) / box.plotHeight;
+
+      const willZoomX = dx >= 8 && bounds.xMax > bounds.xMin;
+      const willZoomY = dy >= 8 && bounds.hasY && bounds.yMax > bounds.yMin;
+      if (!willZoomX && !willZoomY) return;
+
+      setZoomHistory(prev => [...prev.slice(-19), {
+        x: bounds.zoomDomain,
+        y: bounds.yZoomDomain,
+        vZoom: bounds.vZoom
+      }]);
+
+      if (willZoomX) {
+        const xSpan = bounds.xMax - bounds.xMin;
+        const newStart = Math.round(bounds.xMin + fx1 * xSpan);
+        const newEnd = Math.round(bounds.xMin + fx2 * xSpan);
+        if (newEnd - newStart >= 1000) {
+          setZoomDomain({ start: newStart, end: newEnd });
+        }
+      }
+      if (willZoomY) {
+        const ySpan = bounds.yMax - bounds.yMin;
+        const newYMax = bounds.yMax - fy1 * ySpan;
+        const newYMin = bounds.yMax - fy2 * ySpan;
+        if (newYMax - newYMin >= 0.001) {
+          setYZoomDomain({ min: newYMin, max: newYMax });
+          setVZoom(1);
+        }
+      }
+    };
+
+    window.addEventListener('mousemove', handleWindowMouseMove);
+    window.addEventListener('mouseup', handleWindowMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', handleWindowMouseMove);
+      window.removeEventListener('mouseup', handleWindowMouseUp);
+    };
+  }, [!!marqueeBox]);
+
+  useEffect(() => {
+    if (!isPanningChart) return;
+    const handlePanMove = (e: MouseEvent) => {
+      const anchor = panAnchorRef.current;
+      if (!anchor) return;
+      const deltaPxX = e.clientX - anchor.startClientX;
+      const deltaPxY = e.clientY - anchor.startClientY;
+      const xSpan = anchor.origX.end - anchor.origX.start;
+      const dxMs = -(deltaPxX / anchor.plotWidth) * xSpan;
+      setZoomDomain({
+        start: Math.round(anchor.origX.start + dxMs),
+        end: Math.round(anchor.origX.end + dxMs)
+      });
+      if (anchor.origY && anchor.wasYZoomed) {
+        const ySpan = anchor.origY.max - anchor.origY.min;
+        const dyVal = (deltaPxY / anchor.plotHeight) * ySpan;
+        setYZoomDomain({
+          min: anchor.origY.min + dyVal,
+          max: anchor.origY.max + dyVal
+        });
+        setVZoom(1);
+      }
+    };
+    const handlePanUp = () => {
+      panAnchorRef.current = null;
+      setIsPanningChart(false);
+    };
+    window.addEventListener('mousemove', handlePanMove);
+    window.addEventListener('mouseup', handlePanUp);
+    return () => {
+      window.removeEventListener('mousemove', handlePanMove);
+      window.removeEventListener('mouseup', handlePanUp);
+    };
+  }, [isPanningChart]);
 
   return (
     <div className="space-y-6">
@@ -5872,13 +6079,19 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
                 <RefreshCw size={14} />
                 General Reset
             </button>
-            {zoomDomain && (
-              <button onClick={zoomOut} className="px-3 py-1.5 bg-sky-100 hover:bg-sky-200 text-sky-700 text-xs font-bold rounded-lg flex items-center gap-1 transition-colors shadow-sm border border-sky-200"><ZoomOut size={14} /> Reset Zoom X</button>
+            {zoomHistory.length > 0 && (
+              <button onClick={stepBackZoom} className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-lg flex items-center gap-1 transition-colors shadow-sm border border-slate-200" title="Kembali ke level zoom sebelumnya">
+                <Undo2 size={13} /> Zoom Back
+              </button>
+            )}
+            {(zoomDomain || yZoomDomain || vZoom !== 1) && (
+              <button onClick={zoomOut} className="px-3 py-1.5 bg-sky-100 hover:bg-sky-200 text-sky-700 text-xs font-bold rounded-lg flex items-center gap-1 transition-colors shadow-sm border border-sky-200" title="Reset Zoom X & Y (atau double-click grafik)"><ZoomOut size={14} /> Reset Zoom</button>
             )}
             
             <div className="flex bg-slate-100 p-1 rounded-lg border border-slate-200">
-              <button onClick={() => setDragAction('zoom')} className={`px-2.5 py-1 text-[10px] font-bold rounded uppercase tracking-wider transition-colors ${dragAction === 'zoom' ? 'bg-white shadow-sm text-sky-700' : 'text-slate-500'}`}>Zoom</button>
-              <button onClick={() => setDragAction('delete')} className={`px-2.5 py-1 text-[10px] font-bold rounded uppercase tracking-wider transition-colors ${dragAction === 'delete' ? 'bg-rose-500 shadow-sm text-white' : 'text-slate-500'}`}>Delete</button>
+              <button onClick={() => setDragAction('zoom')} className={`px-2.5 py-1 text-[10px] font-bold rounded uppercase tracking-wider transition-colors flex items-center gap-1 ${dragAction === 'zoom' ? 'bg-white shadow-sm text-sky-700' : 'text-slate-500 hover:text-slate-700'}`} title="Drag kotak pada grafik untuk Zoom Window (X & Y)"><Scan size={11} /> Zoom Window</button>
+              <button onClick={() => setDragAction('pan')} className={`px-2.5 py-1 text-[10px] font-bold rounded uppercase tracking-wider transition-colors flex items-center gap-1 ${dragAction === 'pan' ? 'bg-white shadow-sm text-sky-700' : 'text-slate-500 hover:text-slate-700'}`} title="Geser tampilan grafik"><Move size={11} /> Geser</button>
+              <button onClick={() => setDragAction('delete')} className={`px-2.5 py-1 text-[10px] font-bold rounded uppercase tracking-wider transition-colors ${dragAction === 'delete' ? 'bg-rose-500 shadow-sm text-white' : 'text-slate-500 hover:text-slate-700'}`}>Delete</button>
             </div>
 
             {modifiers.length > 0 && (
@@ -5976,6 +6189,53 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
         <div 
             ref={chartScrollRef}
             className="relative h-[600px] sm:h-[650px] lg:h-[700px] 2xl:h-[760px] w-full mt-[-5px] group bg-white pt-2 pb-4"
+            onMouseDown={(e) => {
+                if (e.button !== 0 || contextMenu || !records.length) return;
+                if (dragAction !== 'zoom' && dragAction !== 'pan') return;
+                const target = e.target as HTMLElement;
+                if (target.closest('button, input, select, .export-exclude, .recharts-brush, .recharts-legend-wrapper')) return;
+                const plot = getChartPlotBounds(chartScrollRef.current);
+                if (!plot) return;
+                const px = e.clientX - plot.containerLeft;
+                const py = e.clientY - plot.containerTop;
+                if (px < plot.left - 4 || px > plot.left + plot.width + 4 || py < plot.top - 4 || py > plot.top + plot.height + 4) return;
+                const clampedX = Math.max(plot.left, Math.min(plot.left + plot.width, px));
+                const clampedY = Math.max(plot.top, Math.min(plot.top + plot.height, py));
+
+                if (dragAction === 'zoom') {
+                    const box: MarqueeSelectionBox = {
+                        startX: clampedX,
+                        startY: clampedY,
+                        curX: clampedX,
+                        curY: clampedY,
+                        plotLeft: plot.left,
+                        plotTop: plot.top,
+                        plotWidth: plot.width,
+                        plotHeight: plot.height
+                    };
+                    marqueeBoxRef.current = box;
+                    setMarqueeBox(box);
+                } else if (dragAction === 'pan') {
+                    const bounds = latestChartBoundsRef.current;
+                    panAnchorRef.current = {
+                        startClientX: e.clientX,
+                        startClientY: e.clientY,
+                        plotWidth: plot.width,
+                        plotHeight: plot.height,
+                        origX: { start: bounds.xMin, end: bounds.xMax },
+                        origY: bounds.hasY ? { min: bounds.yMin, max: bounds.yMax } : null,
+                        wasYZoomed: !!(bounds.yZoomDomain || bounds.vZoom !== 1)
+                    };
+                    setIsPanningChart(true);
+                }
+            }}
+            onDoubleClick={(e) => {
+                const target = e.target as HTMLElement;
+                if (target.closest('button, input, select, .export-exclude, .recharts-brush, .recharts-legend-wrapper')) return;
+                if (zoomDomain || yZoomDomain || vZoom !== 1) {
+                    zoomOut();
+                }
+            }}
             onContextMenu={(e) => {
                 e.preventDefault();
                 setContextMenu({ x: e.clientX, y: e.clientY });
@@ -6053,7 +6313,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
               >
                 <span>General Reset</span>
               </button>
-              {zoomDomain && (
+              {(zoomDomain || yZoomDomain || vZoom !== 1) && (
               <button 
                 className="w-full text-left px-4 py-2 font-semibold text-slate-700 hover:bg-slate-100 hover:text-sky-600 transition-colors flex items-center gap-2"
                 onClick={() => {
@@ -6124,11 +6384,40 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
                </button>
             </div>
           )}
+          {marqueeBox && (() => {
+            const left = Math.min(marqueeBox.startX, marqueeBox.curX);
+            const top = Math.min(marqueeBox.startY, marqueeBox.curY);
+            const width = Math.abs(marqueeBox.curX - marqueeBox.startX);
+            const height = Math.abs(marqueeBox.curY - marqueeBox.startY);
+            const bounds = latestChartBoundsRef.current;
+            const fx1 = (left - marqueeBox.plotLeft) / marqueeBox.plotWidth;
+            const fx2 = (left + width - marqueeBox.plotLeft) / marqueeBox.plotWidth;
+            const fy1 = (top - marqueeBox.plotTop) / marqueeBox.plotHeight;
+            const fy2 = (top + height - marqueeBox.plotTop) / marqueeBox.plotHeight;
+            const tStart = bounds.xMin + fx1 * (bounds.xMax - bounds.xMin);
+            const tEnd = bounds.xMin + fx2 * (bounds.xMax - bounds.xMin);
+            const yTop = bounds.yMax - fy1 * (bounds.yMax - bounds.yMin);
+            const yBot = bounds.yMax - fy2 * (bounds.yMax - bounds.yMin);
+            return (
+              <div
+                className="pointer-events-none absolute z-30 border-2 border-dashed border-[#0284c7] bg-sky-500/15 shadow-sm rounded-[2px]"
+                style={{ left, top, width, height }}
+              >
+                {(width >= 12 || height >= 12) && bounds.xMax > bounds.xMin && (
+                  <div className="absolute -top-7 left-0 whitespace-nowrap bg-slate-900/90 text-white text-[10px] font-mono font-bold px-2 py-0.5 rounded shadow-md">
+                    {formatUTC(new Date(tStart), 'dd/MM HH:mm')} – {formatUTC(new Date(tEnd), 'dd/MM HH:mm')}
+                    {bounds.hasY && height >= 8 ? ` • ${yBot.toFixed(2)}m – ${yTop.toFixed(2)}m` : ''}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           <div className="export-exclude absolute right-2 top-2 flex flex-col gap-1 z-10 opacity-0 group-hover:opacity-100 transition-opacity">
             <button onClick={() => setVZoom(z => z * 1.25)} className="p-1.5 bg-white border border-slate-200 rounded shadow-sm text-slate-600 hover:bg-slate-50 hover:text-sky-600 transition-colors" title="Zoom In Vertical">
               <ZoomIn size={14} />
             </button>
-            <button onClick={() => setVZoom(1)} className="p-1.5 bg-white border border-slate-200 rounded shadow-sm text-slate-600 hover:bg-slate-50 hover:text-sky-600 transition-colors" title="Reset Vertical Zoom">
+            <button onClick={() => { setVZoom(1); setYZoomDomain(null); }} className="p-1.5 bg-white border border-slate-200 rounded shadow-sm text-slate-600 hover:bg-slate-50 hover:text-sky-600 transition-colors" title="Reset Vertical Zoom">
               <Maximize size={14} />
             </button>
             <button onClick={() => setVZoom(z => z * 0.8)} className="p-1.5 bg-white border border-slate-200 rounded shadow-sm text-slate-600 hover:bg-slate-50 hover:text-sky-600 transition-colors" title="Zoom Out Vertical">
@@ -6140,35 +6429,20 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
                 className="ml-0 mt-[-30px] pl-0 pt-0"
                 data={displayData} 
                 margin={{ bottom: 10, left: 20, right: 110, top: 20 }} 
-                style={{ cursor: dragAction === 'pan' ? 'move' : (dragAction === 'delete' ? 'copy' : 'crosshair'), userSelect: 'none' }}
+                style={{ cursor: dragAction === 'pan' ? (isPanningChart ? 'grabbing' : 'grab') : (dragAction === 'delete' ? 'copy' : 'crosshair'), userSelect: 'none' }}
                 onMouseDown={(e: any) => {
-                    if (dragAction === 'pan' && e && e.activeLabel) {
-                        setRefAreaLeft(e.activeLabel);
-                    } else if (e && e.activeLabel) {
+                    if (dragAction === 'delete' && e && e.activeLabel) {
                         setRefAreaLeft(e.activeLabel);
                     }
                 }}
                 onMouseMove={(e: any) => {
-                    if (dragAction === 'pan' && refAreaLeft && e && e.activeLabel) {
-                        const delta = Number(refAreaLeft) - Number(e.activeLabel);
-                        if (zoomDomain) {
-                            setZoomDomain({ start: zoomDomain.start + delta, end: zoomDomain.end + delta });
-                        } else if (records.length > 0) {
-                            const start = records[0].timestamp.getTime();
-                            const end = records[records.length - 1].timestamp.getTime();
-                            setZoomDomain({ start: start + delta, end: end + delta });
-                        }
-                        setRefAreaLeft(e.activeLabel);
-                    } else if (refAreaLeft && e && e.activeLabel) {
+                    if (dragAction === 'delete' && refAreaLeft && e && e.activeLabel) {
                         setRefAreaRight(e.activeLabel);
                     }
                 }}
                 onMouseUp={() => {
-                   if (dragAction !== 'pan') {
+                   if (dragAction === 'delete') {
                        handleDragAction();
-                   } else {
-                       setRefAreaLeft('');
-                       setRefAreaRight('');
                    }
                 }}
                 onClick={(e: any) => {
@@ -6182,7 +6456,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
                     }
                 }}
             >
-              <CartesianGrid strokeDasharray="3 3" vertical={true} stroke="#f1f5f9" />
+              <CartesianGrid fill="transparent" strokeDasharray="3 3" vertical={true} stroke="#f1f5f9" />
               <XAxis 
                 dataKey="timeMs" 
                 type="number"
@@ -6201,7 +6475,8 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
                 label={{ value: 'Tinggi Muka Laut (m)', angle: -90, position: 'insideLeft', offset: -5, style: { fontSize: '14px', fontWeight: 'bold', fill: '#475569' } }}
                 tick={{fontSize: 9, fill:'#64748b'}} 
                 axisLine={false} 
-                domain={yDomain} 
+                domain={yDomain}
+                allowDataOverflow
                 width={80}
               />
               <Tooltip 
@@ -6322,6 +6597,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
                 <>
                   <ReferenceLine 
                     y={datums.hat} 
+                    ifOverflow="hidden"
                     label={{ position: 'right', value: `HAT (${datums.hat.toFixed(3)} m)`, fontSize: 10, fontWeight: 700, fill: '#64748b' }} 
                     stroke="#64748b" 
                     strokeDasharray="4 4" 
@@ -6329,6 +6605,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
                   />
                   <ReferenceLine 
                     y={datums.lat} 
+                    ifOverflow="hidden"
                     label={{ position: 'right', value: `LAT (${datums.lat.toFixed(3)} m)`, fontSize: 10, fontWeight: 700, fill: '#64748b' }} 
                     stroke="#64748b" 
                     strokeDasharray="4 4" 
@@ -6336,6 +6613,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
                   />
                   <ReferenceLine 
                     y={z0} 
+                    ifOverflow="hidden"
                     label={{ position: 'right', value: `MSL (${z0.toFixed(3)} m)`, fontSize: 10, fontWeight: 700, fill: '#0284c7' }} 
                     stroke="#0284c7" 
                     strokeDasharray="5 5" 
@@ -6346,11 +6624,11 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
               )}
 
               {moonEvents.map((me, i) => (
-                <ReferenceLine key={i} x={me.time} stroke="none" label={{ position: 'top', value: me.symbol, fontSize: 18 }} />
+                <ReferenceLine key={i} x={me.time} ifOverflow="hidden" stroke="none" label={{ position: 'top', value: me.symbol, fontSize: 18 }} />
               ))}
               
-              {refAreaLeft && refAreaRight ? (
-                <ReferenceArea x1={refAreaLeft} x2={refAreaRight} strokeOpacity={0.3} fill="#0ea5e9" fillOpacity={0.15} />
+              {dragAction === 'delete' && refAreaLeft && refAreaRight ? (
+                <ReferenceArea x1={refAreaLeft} x2={refAreaRight} strokeOpacity={0.3} fill="#ef4444" fillOpacity={0.18} />
               ) : null}
 
               {availableSensors.map((sensor, idx) => {
@@ -7894,9 +8172,32 @@ const PredictionTooltip = ({ active, payload }: any) => {
 };
 
 function PredictionView({ predictions, startDate, endDate, setStartDate, setEndDate, predInterval, setPredInterval, onGenerate, onExport, isLoading, title, hasInsufficientData, useTrendInPrediction, setUseTrendInPrediction }: any) {
-  const [refAreaLeft, setRefAreaLeft] = useState<string>('');
-  const [refAreaRight, setRefAreaRight] = useState<string>('');
   const [zoomDomain, setZoomDomain] = useState<{start: number, end: number} | null>(null);
+  const [yZoomDomain, setYZoomDomain] = useState<{min: number, max: number} | null>(null);
+  const [zoomHistory, setZoomHistory] = useState<Array<{ x: {start: number, end: number} | null, y: {min: number, max: number} | null, vZoom: number }>>([]);
+  const [dragAction, setDragAction] = useState<'zoom' | 'pan'>('zoom');
+  const [marqueeBox, setMarqueeBox] = useState<MarqueeSelectionBox | null>(null);
+  const marqueeBoxRef = useRef<MarqueeSelectionBox | null>(null);
+  const [isPanningChart, setIsPanningChart] = useState(false);
+  const panAnchorRef = useRef<{
+    startClientX: number;
+    startClientY: number;
+    plotWidth: number;
+    plotHeight: number;
+    origX: { start: number; end: number };
+    origY: { min: number; max: number } | null;
+    wasYZoomed: boolean;
+  } | null>(null);
+  const latestChartBoundsRef = useRef<{
+    xMin: number;
+    xMax: number;
+    yMin: number;
+    yMax: number;
+    hasY: boolean;
+    zoomDomain: { start: number; end: number } | null;
+    yZoomDomain: { min: number; max: number } | null;
+    vZoom: number;
+  }>({ xMin: 0, xMax: 0, yMin: 0, yMax: 1, hasY: false, zoomDomain: null, yZoomDomain: null, vZoom: 1 });
   const [vZoom, setVZoom] = useState(1);
   const chartScrollRef = useRef<HTMLDivElement>(null);
   const chartContainerRef = useRef<HTMLDivElement>(null);
@@ -8033,6 +8334,14 @@ function PredictionView({ predictions, startDate, endDate, setStartDate, setEndD
   const moonEvents = useMemo(() => getMoonEvents(displayPreds), [displayPreds]);
 
   const predYDomain = useMemo(() => {
+    if (yZoomDomain) {
+      const center = (yZoomDomain.max + yZoomDomain.min) / 2;
+      const span = (yZoomDomain.max - yZoomDomain.min) / 2;
+      return [
+        center - (span / vZoom),
+        center + (span / vZoom)
+      ];
+    }
     if (!displayPreds.length) return ['auto', 'auto'];
     
     let min = Number.MAX_VALUE;
@@ -8046,7 +8355,7 @@ function PredictionView({ predictions, startDate, endDate, setStartDate, setEndD
     
     if (min === Number.MAX_VALUE) return ['auto', 'auto'];
     
-    const padding = (max - min) * 0.1;
+    const padding = Math.max(0.05, (max - min) * 0.1);
     const boundedMin = min - padding;
     const boundedMax = max + padding;
     
@@ -8057,20 +8366,144 @@ function PredictionView({ predictions, startDate, endDate, setStartDate, setEndD
         center - (span / vZoom),
         center + (span / vZoom)
     ];
-  }, [displayPreds, vZoom]);
+  }, [displayPreds, vZoom, yZoomDomain]);
 
-  const zoom = () => {
-    if (refAreaLeft === refAreaRight || refAreaRight === '') {
-      setRefAreaLeft('');
-      setRefAreaRight('');
-      return;
-    }
-    setZoomDomain({ start: Number(refAreaLeft), end: Number(refAreaRight) });
-    setRefAreaLeft('');
-    setRefAreaRight('');
+  latestChartBoundsRef.current = {
+    xMin: zoomDomain ? zoomDomain.start : (displayPredsRaw[0]?.timeMs || 0),
+    xMax: zoomDomain ? zoomDomain.end : (displayPredsRaw[displayPredsRaw.length - 1]?.timeMs || 0),
+    yMin: Array.isArray(predYDomain) && typeof predYDomain[0] === 'number' ? predYDomain[0] : 0,
+    yMax: Array.isArray(predYDomain) && typeof predYDomain[1] === 'number' ? predYDomain[1] : 1,
+    hasY: Array.isArray(predYDomain) && typeof predYDomain[0] === 'number' && typeof predYDomain[1] === 'number',
+    zoomDomain,
+    yZoomDomain,
+    vZoom
   };
 
-  const zoomOut = () => setZoomDomain(null);
+  useEffect(() => {
+    if (!marqueeBox) return;
+    const handleWindowMouseMove = (e: MouseEvent) => {
+      const el = chartScrollRef.current;
+      const box = marqueeBoxRef.current;
+      if (!el || !box) return;
+      const rect = el.getBoundingClientRect();
+      const rawX = e.clientX - rect.left;
+      const rawY = e.clientY - rect.top;
+      const curX = Math.max(box.plotLeft, Math.min(box.plotLeft + box.plotWidth, rawX));
+      const curY = Math.max(box.plotTop, Math.min(box.plotTop + box.plotHeight, rawY));
+      const next = { ...box, curX, curY };
+      marqueeBoxRef.current = next;
+      setMarqueeBox(next);
+    };
+
+    const handleWindowMouseUp = () => {
+      const box = marqueeBoxRef.current;
+      marqueeBoxRef.current = null;
+      setMarqueeBox(null);
+      if (!box) return;
+
+      const left = Math.min(box.startX, box.curX);
+      const right = Math.max(box.startX, box.curX);
+      const top = Math.min(box.startY, box.curY);
+      const bottom = Math.max(box.startY, box.curY);
+      const dx = right - left;
+      const dy = bottom - top;
+      if (dx < 8 && dy < 8) return;
+
+      const bounds = latestChartBoundsRef.current;
+      const fx1 = (left - box.plotLeft) / box.plotWidth;
+      const fx2 = (right - box.plotLeft) / box.plotWidth;
+      const fy1 = (top - box.plotTop) / box.plotHeight;
+      const fy2 = (bottom - box.plotTop) / box.plotHeight;
+
+      const willZoomX = dx >= 8 && bounds.xMax > bounds.xMin;
+      const willZoomY = dy >= 8 && bounds.hasY && bounds.yMax > bounds.yMin;
+      if (!willZoomX && !willZoomY) return;
+
+      setZoomHistory(prev => [...prev.slice(-19), {
+        x: bounds.zoomDomain,
+        y: bounds.yZoomDomain,
+        vZoom: bounds.vZoom
+      }]);
+
+      if (willZoomX) {
+        const xSpan = bounds.xMax - bounds.xMin;
+        const newStart = Math.round(bounds.xMin + fx1 * xSpan);
+        const newEnd = Math.round(bounds.xMin + fx2 * xSpan);
+        if (newEnd - newStart >= 1000) {
+          setZoomDomain({ start: newStart, end: newEnd });
+        }
+      }
+      if (willZoomY) {
+        const ySpan = bounds.yMax - bounds.yMin;
+        const newYMax = bounds.yMax - fy1 * ySpan;
+        const newYMin = bounds.yMax - fy2 * ySpan;
+        if (newYMax - newYMin >= 0.001) {
+          setYZoomDomain({ min: newYMin, max: newYMax });
+          setVZoom(1);
+        }
+      }
+    };
+
+    window.addEventListener('mousemove', handleWindowMouseMove);
+    window.addEventListener('mouseup', handleWindowMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', handleWindowMouseMove);
+      window.removeEventListener('mouseup', handleWindowMouseUp);
+    };
+  }, [!!marqueeBox]);
+
+  useEffect(() => {
+    if (!isPanningChart) return;
+    const handlePanMove = (e: MouseEvent) => {
+      const anchor = panAnchorRef.current;
+      if (!anchor) return;
+      const deltaPxX = e.clientX - anchor.startClientX;
+      const deltaPxY = e.clientY - anchor.startClientY;
+      const xSpan = anchor.origX.end - anchor.origX.start;
+      const dxMs = -(deltaPxX / anchor.plotWidth) * xSpan;
+      setZoomDomain({
+        start: Math.round(anchor.origX.start + dxMs),
+        end: Math.round(anchor.origX.end + dxMs)
+      });
+      if (anchor.origY && anchor.wasYZoomed) {
+        const ySpan = anchor.origY.max - anchor.origY.min;
+        const dyVal = (deltaPxY / anchor.plotHeight) * ySpan;
+        setYZoomDomain({
+          min: anchor.origY.min + dyVal,
+          max: anchor.origY.max + dyVal
+        });
+        setVZoom(1);
+      }
+    };
+    const handlePanUp = () => {
+      panAnchorRef.current = null;
+      setIsPanningChart(false);
+    };
+    window.addEventListener('mousemove', handlePanMove);
+    window.addEventListener('mouseup', handlePanUp);
+    return () => {
+      window.removeEventListener('mousemove', handlePanMove);
+      window.removeEventListener('mouseup', handlePanUp);
+    };
+  }, [isPanningChart]);
+
+  const stepBackZoom = () => {
+    setZoomHistory(prev => {
+      if (!prev.length) return prev;
+      const last = prev[prev.length - 1];
+      setZoomDomain(last.x);
+      setYZoomDomain(last.y);
+      setVZoom(last.vZoom);
+      return prev.slice(0, -1);
+    });
+  };
+
+  const zoomOut = () => {
+    setZoomDomain(null);
+    setYZoomDomain(null);
+    setVZoom(1);
+    setZoomHistory([]);
+  };
 
   return (
     <div className="space-y-6">
@@ -8223,12 +8656,21 @@ function PredictionView({ predictions, startDate, endDate, setStartDate, setEndD
               </button>
             </div>
           )}
-          <div className="flex justify-between items-center mb-8 px-2">
+          <div className="flex flex-wrap justify-between items-center gap-3 mb-8 px-2">
             <h3 className="font-black text-slate-800 text-lg font-display">Predicted Mean Sea Level (m)</h3>
-            <div className="flex gap-2">
-              {zoomDomain && (
-                <button onClick={zoomOut} className="flex items-center gap-2 px-4 py-2 bg-sky-100 hover:bg-sky-200 border border-sky-200 rounded-xl text-xs font-bold text-sky-700 transition-colors"><ZoomOut size={14} /> Reset Zoom X</button>
+            <div className="flex flex-wrap items-center gap-2">
+              {zoomHistory.length > 0 && (
+                <button onClick={stepBackZoom} className="flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 transition-colors" title="Kembali ke level zoom sebelumnya">
+                  <Undo2 size={13} /> Zoom Back
+                </button>
               )}
+              {(zoomDomain || yZoomDomain || vZoom !== 1) && (
+                <button onClick={zoomOut} className="flex items-center gap-2 px-4 py-2 bg-sky-100 hover:bg-sky-200 border border-sky-200 rounded-xl text-xs font-bold text-sky-700 transition-colors" title="Reset Zoom X & Y (atau double-click grafik)"><ZoomOut size={14} /> Reset Zoom</button>
+              )}
+              <div className="flex bg-slate-100 p-1 rounded-xl border border-slate-200">
+                <button onClick={() => setDragAction('zoom')} className={`px-2.5 py-1 text-[10px] font-bold rounded-lg uppercase tracking-wider transition-colors flex items-center gap-1 ${dragAction === 'zoom' ? 'bg-white shadow-sm text-sky-700' : 'text-slate-500 hover:text-slate-700'}`} title="Drag kotak pada grafik untuk Zoom Window (X & Y)"><Scan size={11} /> Zoom Window</button>
+                <button onClick={() => setDragAction('pan')} className={`px-2.5 py-1 text-[10px] font-bold rounded-lg uppercase tracking-wider transition-colors flex items-center gap-1 ${dragAction === 'pan' ? 'bg-white shadow-sm text-sky-700' : 'text-slate-500 hover:text-slate-700'}`} title="Geser tampilan grafik"><Move size={11} /> Geser</button>
+              </div>
               <button 
                 onClick={() => onExport('csv')}
                 className="flex items-center gap-2 px-4 py-2 border border-slate-200 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-50 transition-colors"
@@ -8270,17 +8712,90 @@ function PredictionView({ predictions, startDate, endDate, setStartDate, setEndD
              ref={chartScrollRef} 
              className="relative group h-[400px] w-full" 
              style={{ willChange: 'transform, opacity', transform: 'translateZ(0)' }}
+             onMouseDown={(e) => {
+                if (e.button !== 0 || contextMenu || !displayPredsRaw.length) return;
+                const target = e.target as HTMLElement;
+                if (target.closest('button, input, select, .export-exclude, .recharts-brush, .recharts-legend-wrapper')) return;
+                const plot = getChartPlotBounds(chartScrollRef.current);
+                if (!plot) return;
+                const px = e.clientX - plot.containerLeft;
+                const py = e.clientY - plot.containerTop;
+                if (px < plot.left - 4 || px > plot.left + plot.width + 4 || py < plot.top - 4 || py > plot.top + plot.height + 4) return;
+                const clampedX = Math.max(plot.left, Math.min(plot.left + plot.width, px));
+                const clampedY = Math.max(plot.top, Math.min(plot.top + plot.height, py));
+
+                if (dragAction === 'zoom') {
+                    const box: MarqueeSelectionBox = {
+                        startX: clampedX,
+                        startY: clampedY,
+                        curX: clampedX,
+                        curY: clampedY,
+                        plotLeft: plot.left,
+                        plotTop: plot.top,
+                        plotWidth: plot.width,
+                        plotHeight: plot.height
+                    };
+                    marqueeBoxRef.current = box;
+                    setMarqueeBox(box);
+                } else if (dragAction === 'pan') {
+                    const bounds = latestChartBoundsRef.current;
+                    panAnchorRef.current = {
+                        startClientX: e.clientX,
+                        startClientY: e.clientY,
+                        plotWidth: plot.width,
+                        plotHeight: plot.height,
+                        origX: { start: bounds.xMin, end: bounds.xMax },
+                        origY: bounds.hasY ? { min: bounds.yMin, max: bounds.yMax } : null,
+                        wasYZoomed: !!(bounds.yZoomDomain || bounds.vZoom !== 1)
+                    };
+                    setIsPanningChart(true);
+                }
+             }}
+             onDoubleClick={(e) => {
+                const target = e.target as HTMLElement;
+                if (target.closest('button, input, select, .export-exclude, .recharts-brush, .recharts-legend-wrapper')) return;
+                if (zoomDomain || yZoomDomain || vZoom !== 1) {
+                    zoomOut();
+                }
+             }}
              onContextMenu={(e) => {
                 e.preventDefault();
-                // Getting coordinate relative to container if needed, or viewport
                 setContextMenu({ x: e.clientX, y: e.clientY });
              }}
           >
+            {marqueeBox && (() => {
+              const left = Math.min(marqueeBox.startX, marqueeBox.curX);
+              const top = Math.min(marqueeBox.startY, marqueeBox.curY);
+              const width = Math.abs(marqueeBox.curX - marqueeBox.startX);
+              const height = Math.abs(marqueeBox.curY - marqueeBox.startY);
+              const bounds = latestChartBoundsRef.current;
+              const fx1 = (left - marqueeBox.plotLeft) / marqueeBox.plotWidth;
+              const fx2 = (left + width - marqueeBox.plotLeft) / marqueeBox.plotWidth;
+              const fy1 = (top - marqueeBox.plotTop) / marqueeBox.plotHeight;
+              const fy2 = (top + height - marqueeBox.plotTop) / marqueeBox.plotHeight;
+              const tStart = bounds.xMin + fx1 * (bounds.xMax - bounds.xMin);
+              const tEnd = bounds.xMin + fx2 * (bounds.xMax - bounds.xMin);
+              const yTop = bounds.yMax - fy1 * (bounds.yMax - bounds.yMin);
+              const yBot = bounds.yMax - fy2 * (bounds.yMax - bounds.yMin);
+              return (
+                <div
+                  className="pointer-events-none absolute z-30 border-2 border-dashed border-[#0284c7] bg-sky-500/15 shadow-sm rounded-[2px]"
+                  style={{ left, top, width, height }}
+                >
+                  {(width >= 12 || height >= 12) && bounds.xMax > bounds.xMin && (
+                    <div className="absolute -top-7 left-0 whitespace-nowrap bg-slate-900/90 text-white text-[10px] font-mono font-bold px-2 py-0.5 rounded shadow-md">
+                      {formatUTC(new Date(tStart), 'dd/MM HH:mm')} – {formatUTC(new Date(tEnd), 'dd/MM HH:mm')}
+                      {bounds.hasY && height >= 8 ? ` • ${yBot.toFixed(2)}m – ${yTop.toFixed(2)}m` : ''}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
             <div className="export-exclude absolute right-8 top-2 flex flex-col gap-1 z-10 opacity-0 group-hover:opacity-100 transition-opacity">
               <button onClick={() => setVZoom(z => z * 1.25)} className="p-1.5 bg-white border border-slate-200 rounded shadow-sm text-slate-600 hover:bg-slate-50 hover:text-sky-600 transition-colors" title="Zoom In Vertical">
                 <ZoomIn size={14} />
               </button>
-              <button onClick={() => setVZoom(1)} className="p-1.5 bg-white border border-slate-200 rounded shadow-sm text-slate-600 hover:bg-slate-50 hover:text-sky-600 transition-colors" title="Reset Vertical Zoom">
+              <button onClick={() => { setVZoom(1); setYZoomDomain(null); }} className="p-1.5 bg-white border border-slate-200 rounded shadow-sm text-slate-600 hover:bg-slate-50 hover:text-sky-600 transition-colors" title="Reset Vertical Zoom">
                 <Maximize size={14} />
               </button>
               <button onClick={() => setVZoom(z => z * 0.8)} className="p-1.5 bg-white border border-slate-200 rounded shadow-sm text-slate-600 hover:bg-slate-50 hover:text-sky-600 transition-colors" title="Zoom Out Vertical">
@@ -8291,10 +8806,7 @@ function PredictionView({ predictions, startDate, endDate, setStartDate, setEndD
               <AreaChart 
                 data={displayPreds} 
                 margin={{ bottom: 20 }}
-                style={{ cursor: 'crosshair', userSelect: 'none' }}
-                onMouseDown={(e: any) => e && e.activeLabel && setRefAreaLeft(e.activeLabel)}
-                onMouseMove={(e: any) => refAreaLeft && e && e.activeLabel && setRefAreaRight(e.activeLabel)}
-                onMouseUp={zoom}
+                style={{ cursor: dragAction === 'pan' ? (isPanningChart ? 'grabbing' : 'grab') : 'crosshair', userSelect: 'none' }}
               >
               <defs>
                 <linearGradient id="colorVal" x1="0" y1="0" x2="0" y2="1">
@@ -8302,7 +8814,7 @@ function PredictionView({ predictions, startDate, endDate, setStartDate, setEndD
                   <stop offset="95%" stopColor="#0284c7" stopOpacity={0}/>
                 </linearGradient>
               </defs>
-              <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+              <CartesianGrid fill="transparent" strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
               <XAxis 
                 dataKey="timeMs" 
                 type="number"
@@ -8319,13 +8831,14 @@ function PredictionView({ predictions, startDate, endDate, setStartDate, setEndD
                 label={{ value: 'Elevasi (m)', angle: -90, position: 'insideLeft', offset: -10, style: { fontSize: '11px', fontWeight: 'bold', fill: '#475569' } }}
                 tick={{fontSize: 9, fill: '#64748b'}} 
                 axisLine={false} 
-                domain={predYDomain} 
+                domain={predYDomain}
+                allowDataOverflow
                 width={80}
               />
               <Tooltip content={<PredictionTooltip />} />
               
               {moonEvents.map((me, i) => (
-                <ReferenceLine key={i} x={me.time} stroke="none" label={{ position: 'top', value: me.symbol, fontSize: 16 }} />
+                <ReferenceLine key={i} x={me.time} ifOverflow="hidden" stroke="none" label={{ position: 'top', value: me.symbol, fontSize: 16 }} />
               ))}
 
               {displayPreds.length > 0 && displayPreds[0].range && (
@@ -8352,10 +8865,6 @@ function PredictionView({ predictions, startDate, endDate, setStartDate, setEndD
                 isAnimationActive={false}
                 connectNulls 
               />
-              
-              {refAreaLeft && refAreaRight ? (
-                <ReferenceArea x1={refAreaLeft} x2={refAreaRight} strokeOpacity={0.3} fill="#0ea5e9" fillOpacity={0.15} />
-              ) : null}
 
               <Brush 
                 {...{data: predBrushData} as any}
