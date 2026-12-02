@@ -94,7 +94,6 @@ export default function ConnectView({
   const [isCrashedError, setIsCrashedError] = useState(false);
   const [tableNotFound, setTableNotFound] = useState(false);
   const [repairReport, setRepairReport] = useState<{ message: string, details?: any } | null>(null);
-  const [showToolsPanel, setShowToolsPanel] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
 
   const isLocalhostApp = typeof window !== 'undefined' && 
@@ -934,18 +933,7 @@ export default function ConnectView({
 
         {/* Query Target Section */}
         <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="text-sm font-black text-slate-800 uppercase tracking-widest">Query to Database</h2>
-            <button
-              type="button"
-              onClick={() => setShowToolsPanel(!showToolsPanel)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-sky-700 bg-sky-50 hover:bg-sky-100 border border-sky-200 transition"
-              title="Periksa atau perbaiki tabel MyISAM (REPAIR TABLE)"
-            >
-              <Wrench size={13} />
-              <span>{showToolsPanel ? 'Sembunyikan Menu Perbaikan' : 'Pemeliharaan / Perbaiki Tabel'}</span>
-            </button>
-          </div>
+          <h2 className="text-sm font-black text-slate-800 uppercase tracking-widest mb-4">Query to Database</h2>
           
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
@@ -1250,7 +1238,7 @@ export default function ConnectView({
           )}
 
           {/* Crashed Table / Repair Tools Panel */}
-          {(isCrashedError || showToolsPanel) && (
+          {isCrashedError && (
             <div className={`mt-5 p-4 rounded-xl border text-xs ${isCrashedError ? 'bg-rose-50 border-rose-200 text-rose-900' : 'bg-slate-50 border-slate-200 text-slate-800'}`}>
               <div className="flex items-start gap-3">
                 <Wrench className={`${isCrashedError ? 'text-rose-600' : 'text-sky-600'} mt-0.5 shrink-0`} size={20} />
