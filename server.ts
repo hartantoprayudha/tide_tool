@@ -605,7 +605,7 @@ function deduplicateRowsByMinute(rows: any[]): any[] {
             \`StationId\` varchar(10) NOT NULL,
             \`TimeStamp\` datetime NOT NULL,
             \`combination\` float DEFAULT NULL,
-            \`Interpolation\` float NOT NULL,
+            \`Interpolation\` float DEFAULT NULL,
             \`Sensor1\` float DEFAULT NULL,
             \`Sensor2\` float DEFAULT NULL,
             \`Sensor3\` float DEFAULT NULL,
@@ -699,6 +699,69 @@ function deduplicateRowsByMinute(rows: any[]): any[] {
     }
   });
 
+  // API POST route to convert Intp / Interpolation column from NOT NULL to DEFAULT NULL on validdata or validdata2
+  app.post("/api/db/make-interp-nullable", async (req, res) => {
+    const { targetTable } = req.body;
+    const cfg = resolveDbConfig(req.body);
+    const configError = validateDbConfig(cfg);
+    if (configError) {
+      return res.status(400).json({ success: false, error: configError, code: 'ENV_NOT_CONFIGURED' });
+    }
+    if (targetTable !== 'validdata' && targetTable !== 'validdata2') {
+      return res.status(400).json({ success: false, error: "Tabel tujuan harus 'validdata' atau 'validdata2'." });
+    }
+    const safeTable = targetTable;
+    let connection;
+    try {
+      connection = await mysql.createConnection({
+        host: cfg.host,
+        port: cfg.port,
+        user: cfg.user,
+        password: cfg.password,
+        database: cfg.database,
+        connectTimeout: 8000,
+        dateStrings: true
+      });
+
+      const [descRows]: any = await connection.query(`DESCRIBE \`${safeTable}\``);
+      const cols = Array.isArray(descRows) ? descRows : [];
+      const targetCol = cols.find((c: any) => {
+        const lower = String(c?.Field || '').toLowerCase();
+        return safeTable === 'validdata' ? lower === 'intp' : (lower === 'interpolation' || lower === 'intp');
+      });
+
+      if (!targetCol) {
+        return res.status(404).json({
+          success: false,
+          error: `Kolom ${safeTable === 'validdata' ? 'Intp' : 'Interpolation'} tidak ditemukan pada tabel '${safeTable}'.`
+        });
+      }
+
+      const exactField = String(targetCol.Field);
+      const rawType = String(targetCol.Type || '').trim();
+      const safeType = /^(float|double|decimal(\(\d+,\d+\))?)$/i.test(rawType)
+        ? rawType
+        : (safeTable === 'validdata' ? 'double' : 'float');
+
+      await connection.query(`ALTER TABLE \`${safeTable}\` MODIFY COLUMN \`${exactField}\` ${safeType} DEFAULT NULL`);
+
+      res.json({
+        success: true,
+        table: safeTable,
+        column: exactField,
+        message: `Kolom '${exactField}' pada tabel '${safeTable}' berhasil diubah menjadi DEFAULT NULL.`
+      });
+    } catch (error: any) {
+      console.error(`[DB Make Interp Nullable Error]:`, error);
+      const errMsg = formatDbErrorMessage(error, cfg.host, cfg.port);
+      res.status(500).json({ success: false, error: errMsg, code: error.code });
+    } finally {
+      if (connection) {
+        await connection.end();
+      }
+    }
+  });
+
   // API POST route to directly export dataset to validdata or validdata2 table
   app.post("/api/db/export-validdata2", async (req, res) => {
     const { sqlStatements, autoCreateTable, targetTable } = req.body;
@@ -748,7 +811,7 @@ function deduplicateRowsByMinute(rows: any[]): any[] {
               \`StationId\` varchar(10) NOT NULL,
               \`TimeStamp\` datetime NOT NULL,
               \`combination\` float DEFAULT NULL,
-              \`Interpolation\` float NOT NULL,
+              \`Interpolation\` float DEFAULT NULL,
               \`Sensor1\` float DEFAULT NULL,
               \`Sensor2\` float DEFAULT NULL,
               \`Sensor3\` float DEFAULT NULL,

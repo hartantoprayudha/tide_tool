@@ -896,7 +896,7 @@ export default function App() {
   // Interpolation State
   const [interpolationSettings, setInterpolationSettings] = useState({
     enabled: false,
-    maxGapMinutes: 15
+    maxGapMinutes: 360
   });
   
   // Prediction State
@@ -966,80 +966,107 @@ export default function App() {
   // --- CORE ANALYTICS ENGINE (Client-side) ---
 
   const doInterpolation = (settings: typeof interpolationSettings, recordsToInterpolate: any[]) => {
-      const updated = [...recordsToInterpolate];
+      const updated = recordsToInterpolate.map(r => ({ ...r }));
       if (!settings.enabled) {
           for (let i = 0; i < updated.length; i++) {
               updated[i].interpolated = NaN;
           }
           return updated;
       }
-      
-      let dt = 60000;
+
+      if (updated.length === 0) return updated;
+
+      // Determine median sample step in ms so uneven initial timestamps don't distort gap durations
+      let stepMs = 60000;
       if (updated.length > 1) {
-          dt = updated[1].timestamp.getTime() - updated[0].timestamp.getTime();
+          const diffs: number[] = [];
+          const sampleLimit = Math.min(updated.length - 1, 200);
+          for (let idx = 0; idx < sampleLimit; idx++) {
+              const d = updated[idx + 1].timestamp.getTime() - updated[idx].timestamp.getTime();
+              if (d > 0) diffs.push(d);
+          }
+          if (diffs.length > 0) {
+              diffs.sort((a, b) => a - b);
+              stepMs = diffs[Math.floor(diffs.length / 2)];
+          }
       }
+      const stepMins = stepMs / 60000;
+      const baseTimeMs = updated[0].timestamp.getTime();
 
       const interpolatedStream = new Array(updated.length);
       for (let i = 0; i < updated.length; i++) {
-          // Fall back to filtered (Valid stream) if combined is NaN or disabled
-          let baseVal = updated[i].combined;
-          if (isNaN(baseVal)) baseVal = updated[i].filtered;
+          // Fall back to filtered (Valid stream) if combined is missing/non-finite
+          const combVal = updated[i].combined;
+          let baseVal = (typeof combVal === 'number' && Number.isFinite(combVal)) ? combVal : updated[i].filtered;
+          if (typeof baseVal !== 'number' || !Number.isFinite(baseVal)) {
+              baseVal = NaN;
+          }
           interpolatedStream[i] = baseVal;
       }
 
       let i = 0;
       while (i < updated.length) {
-          if (!isNaN(interpolatedStream[i])) {
+          if (typeof interpolatedStream[i] === 'number' && Number.isFinite(interpolatedStream[i])) {
               updated[i].interpolated = interpolatedStream[i];
               i++;
               continue;
           }
 
-          let startGap = i;
+          const startGap = i;
           let endGap = i;
-          while (endGap < updated.length && isNaN(interpolatedStream[endGap])) {
+          while (endGap < updated.length && !(typeof interpolatedStream[endGap] === 'number' && Number.isFinite(interpolatedStream[endGap]))) {
               endGap++;
           }
           const gapLength = endGap - startGap;
-          const gapDurationMins = (gapLength * dt) / 60000;
+          const gapDurationMins = (startGap > 0 && endGap < updated.length)
+              ? Math.max(
+                  gapLength * stepMins,
+                  (updated[endGap].timestamp.getTime() - updated[startGap - 1].timestamp.getTime() - stepMs) / 60000
+                )
+              : gapLength * stepMins;
 
           const prevVal = startGap > 0 ? interpolatedStream[startGap - 1] : NaN;
           const nextVal = endGap < updated.length ? interpolatedStream[endGap] : NaN;
-          
-          if (!isNaN(prevVal) && !isNaN(nextVal) && gapDurationMins <= settings.maxGapMinutes) {
-              let xPoints = [];
-              let yPoints = [];
+          const withinGapLimit = settings.maxGapMinutes <= 0 || gapDurationMins <= settings.maxGapMinutes;
+
+          if (Number.isFinite(prevVal) && Number.isFinite(nextVal) && withinGapLimit) {
+              const xPoints: number[] = [];
+              const yPoints: number[] = [];
               let ptsBefore = 0;
               for (let k = startGap - 1; k >= 0 && ptsBefore < 3; k--) {
-                  if (!isNaN(interpolatedStream[k])) {
-                      xPoints.unshift(k);
+                  if (typeof interpolatedStream[k] === 'number' && Number.isFinite(interpolatedStream[k])) {
+                      xPoints.unshift((updated[k].timestamp.getTime() - baseTimeMs) / 60000);
                       yPoints.unshift(interpolatedStream[k]);
                       ptsBefore++;
                   } else break;
               }
               let ptsAfter = 0;
               for (let k = endGap; k < updated.length && ptsAfter < 3; k++) {
-                  if (!isNaN(interpolatedStream[k])) {
-                      xPoints.push(k);
+                  if (typeof interpolatedStream[k] === 'number' && Number.isFinite(interpolatedStream[k])) {
+                      xPoints.push((updated[k].timestamp.getTime() - baseTimeMs) / 60000);
                       yPoints.push(interpolatedStream[k]);
                       ptsAfter++;
                   } else break;
               }
-              
-              let xi = [];
+
+              const xi: number[] = [];
               for (let j = startGap; j < endGap; j++) {
-                  xi.push(j);
+                  xi.push((updated[j].timestamp.getTime() - baseTimeMs) / 60000);
               }
-              
+
               const yi = solveCubicSpline(xPoints, yPoints, xi);
-              
+              const minBound = Math.min(...yPoints);
+              const maxBound = Math.max(...yPoints);
+
               for (let j = startGap; j < endGap; j++) {
-                  const minBound = Math.min(...yPoints);
-                  const maxBound = Math.max(...yPoints);
                   let interp = yi[j - startGap];
-                  if (interp < minBound - 0.5) interp = minBound - 0.5; 
+                  if (typeof interp !== 'number' || !Number.isFinite(interp)) {
+                      updated[j].interpolated = NaN;
+                      continue;
+                  }
+                  if (interp < minBound - 0.5) interp = minBound - 0.5;
                   if (interp > maxBound + 0.5) interp = maxBound + 0.5;
-                  
+
                   interpolatedStream[j] = parseFloat(interp.toFixed(3));
                   updated[j].interpolated = interpolatedStream[j];
               }
@@ -1741,8 +1768,9 @@ export default function App() {
         setValidCache(updatedCache);
 
         if (!forceFullAnalysis) {
+             const finalProcessed = interpSettings.enabled ? doInterpolation(interpSettings, processed) : processed;
              setLoadingProgress(100);
-             setRecords(processed);
+             setRecords(finalProcessed);
              return;
         }
 
@@ -2451,8 +2479,9 @@ export default function App() {
             setMeVal(me);
         }
 
+        const finalProcessed = interpSettings.enabled ? doInterpolation(interpSettings, processed) : processed;
         setLoadingProgress(100);
-        setRecords(processed);
+        setRecords(finalProcessed);
       } catch (err) {
         console.error("Analysis error", err instanceof Error ? err.message : String(err));
       } finally {
@@ -3768,14 +3797,14 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                         setTimeOffset(0);
                         setModifiers([]);
                         setCombinationSettings({ enabled: false, referenceSensor: '', sourceSensors: [] });
-                        setInterpolationSettings({ enabled: false, maxGapMinutes: 15 });
+                        setInterpolationSettings({ enabled: false, maxGapMinutes: 360 });
                         setValidCache({});
                         setIsFullAnalysisRun(false);
                         setSensorPembersihanActive({});
                         setSensorFilterActive({});
                         
                         // Still run raw analysis without any offsets to recompute raw
-                        runAnalysis(rawData, selectedSensor, 0, 0, [], isDeTiding, { enabled: false, referenceSensor: '', sourceSensors: [] }, { enabled: false, maxGapMinutes: 15 }, false, undefined, harmonicMethod, false, false);
+                        runAnalysis(rawData, selectedSensor, 0, 0, [], isDeTiding, { enabled: false, referenceSensor: '', sourceSensors: [] }, { enabled: false, maxGapMinutes: 360 }, false, undefined, harmonicMethod, false, false);
                     }}
                 />
             )}
@@ -4505,6 +4534,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
     columns: Array<{ Field: string; Type: string; Null: string; Key: string; Default: any; Extra: string }>;
   } | null>(null);
   const [isLoadingSchema, setIsLoadingSchema] = useState(false);
+  const [isUpdatingNullableCol, setIsUpdatingNullableCol] = useState(false);
   const [dbExportSelections, setDbExportSelections] = useState<Record<string, boolean>>({});
   const [dbStationId, setDbStationId] = useState<string>('');
   const [dbOperator, setDbOperator] = useState<string>('BIG');
@@ -4583,6 +4613,34 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
       setLiveTableSchema(null);
     } finally {
       setIsLoadingSchema(false);
+    }
+  };
+
+  const handleMakeInterpNullable = async () => {
+    const creds = dbCredentials || getSavedDbCredentials();
+    setIsUpdatingNullableCol(true);
+    setDirectExportError(null);
+    setDirectExportSuccess(null);
+    try {
+      const res = await fetch('/api/db/make-interp-nullable', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...buildSessionPayload(creds),
+          targetTable: dbTargetTable
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
+        setDirectExportSuccess(data.message || `Kolom interpolasi pada ${dbTargetTable} berhasil diubah ke DEFAULT NULL.`);
+        await fetchTargetTableSchema(dbTargetTable, creds);
+      } else {
+        setDirectExportError(data.error || `Gagal mengubah kolom pada ${dbTargetTable} menjadi DEFAULT NULL.`);
+      }
+    } catch (e: any) {
+      setDirectExportError(e?.message || 'Gagal menghubungi server.');
+    } finally {
+      setIsUpdatingNullableCol(false);
     }
   };
 
@@ -4762,9 +4820,8 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
 
   const getActiveValidDataSchemaColumns = () => {
     if (
-      dbTargetTable === 'validdata' &&
       liveTableSchema &&
-      liveTableSchema.table === 'validdata' &&
+      liveTableSchema.table === dbTargetTable &&
       liveTableSchema.exists &&
       liveTableSchema.columns.length > 0
     ) {
@@ -4792,7 +4849,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
       { Field: 'StationId', Type: 'varchar(10)', Null: 'NO', Key: '', Default: null, Extra: '' },
       { Field: 'TimeStamp', Type: 'datetime', Null: 'NO', Key: '', Default: null, Extra: '' },
       { Field: 'combination', Type: 'float', Null: 'YES', Key: '', Default: null, Extra: '' },
-      { Field: 'Interpolation', Type: 'float', Null: 'NO', Key: '', Default: null, Extra: '' },
+      { Field: 'Interpolation', Type: 'float', Null: 'YES', Key: '', Default: null, Extra: '' },
       { Field: 'Sensor1', Type: 'float', Null: 'YES', Key: '', Default: null, Extra: '' },
       { Field: 'Sensor2', Type: 'float', Null: 'YES', Key: '', Default: null, Extra: '' },
       { Field: 'Sensor3', Type: 'float', Null: 'YES', Key: '', Default: null, Extra: '' },
@@ -4911,14 +4968,14 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
   const generateValidData2SqlStatements = () => {
     if (!records.length) return [];
     
-    let exportData = records;
+    let exportEntries = records.map((r: any, originalIdx: number) => ({ r, originalIdx }));
     if (dbExportStart) {
       const sMs = new Date(dbExportStart + 'Z').getTime();
-      exportData = exportData.filter((r: any) => r.timestamp.getTime() >= sMs);
+      exportEntries = exportEntries.filter((item: any) => item.r.timestamp.getTime() >= sMs);
     }
     if (dbExportEnd) {
       const eMs = new Date(dbExportEnd + 'Z').getTime();
-      exportData = exportData.filter((r: any) => r.timestamp.getTime() <= eMs);
+      exportEntries = exportEntries.filter((item: any) => item.r.timestamp.getTime() <= eMs);
     }
 
     const s1Key = selectedSensorKeys[0] || null;
@@ -4940,15 +4997,14 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
 
     const statements: string[] = [];
     const chunkSize = 250;
-    for (let c = 0; c < exportData.length; c += chunkSize) {
-      const chunk = exportData.slice(c, c + chunkSize);
+    for (let c = 0; c < exportEntries.length; c += chunkSize) {
+      const chunk = exportEntries.slice(c, c + chunkSize);
       const valueRows: string[] = [];
 
-      chunk.forEach((r: any, idx: number) => {
-        const globalIdx = c + idx;
+      chunk.forEach((item: any) => {
         valueRows.push(
           buildRowSqlForTable(
-            r, globalIdx, cols, stId, stCode, nowUtcStr,
+            item.r, item.originalIdx, cols, stId, stCode, nowUtcStr,
             sourceStr, operatorStr, remarkStr,
             s1Key, s2Key, s3Key, combKey, interpKey
           )
@@ -4966,19 +5022,19 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
   const generateValidData2Sql = (previewRows?: number) => {
     if (!records.length) return '';
     
-    let exportData = records;
+    let exportEntries = records.map((r: any, originalIdx: number) => ({ r, originalIdx }));
     if (dbExportStart) {
       const sMs = new Date(dbExportStart + 'Z').getTime();
-      exportData = exportData.filter((r: any) => r.timestamp.getTime() >= sMs);
+      exportEntries = exportEntries.filter((item: any) => item.r.timestamp.getTime() >= sMs);
     }
     if (dbExportEnd) {
       const eMs = new Date(dbExportEnd + 'Z').getTime();
-      exportData = exportData.filter((r: any) => r.timestamp.getTime() <= eMs);
+      exportEntries = exportEntries.filter((item: any) => item.r.timestamp.getTime() <= eMs);
     }
 
-    const totalRowsCount = exportData.length;
+    const totalRowsCount = exportEntries.length;
     if (previewRows) {
-      exportData = exportData.slice(0, previewRows);
+      exportEntries = exportEntries.slice(0, previewRows);
     }
 
     const s1Key = selectedSensorKeys[0] || null;
@@ -5029,7 +5085,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
         lines.push(`  \`StationId\` varchar(10) NOT NULL,`);
         lines.push(`  \`TimeStamp\` datetime NOT NULL,`);
         lines.push(`  \`combination\` float DEFAULT NULL,`);
-        lines.push(`  \`Interpolation\` float NOT NULL,`);
+        lines.push(`  \`Interpolation\` float DEFAULT NULL,`);
         lines.push(`  \`Sensor1\` float DEFAULT NULL,`);
         lines.push(`  \`Sensor2\` float DEFAULT NULL,`);
         lines.push(`  \`Sensor3\` float DEFAULT NULL,`);
@@ -5042,15 +5098,14 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
     }
 
     const chunkSize = previewRows ? previewRows : 250;
-    for (let c = 0; c < exportData.length; c += chunkSize) {
-      const chunk = exportData.slice(c, c + chunkSize);
+    for (let c = 0; c < exportEntries.length; c += chunkSize) {
+      const chunk = exportEntries.slice(c, c + chunkSize);
       const valueRows: string[] = [];
 
-      chunk.forEach((r: any, idx: number) => {
-        const globalIdx = c + idx;
+      chunk.forEach((item: any) => {
         valueRows.push(
           buildRowSqlForTable(
-            r, globalIdx, cols, stId, stCode, nowUtcStr,
+            item.r, item.originalIdx, cols, stId, stCode, nowUtcStr,
             sourceStr, operatorStr, remarkStr,
             s1Key, s2Key, s3Key, combKey, interpKey
           )
@@ -5927,6 +5982,41 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
                     >
                         Hitung Interpolasi
                     </button>
+                    <div className="p-2 bg-rose-50/70 border border-rose-200/80 rounded-lg space-y-1.5">
+                        <div className="flex items-center justify-between text-[10px]">
+                            <span className="font-bold text-rose-900">Maks Gap Interpolasi:</span>
+                            <span className="font-mono font-bold text-rose-700">
+                              {interpolationSettings.maxGapMinutes <= 0 ? 'Semua Gap' : `${interpolationSettings.maxGapMinutes} mnt`}
+                            </span>
+                        </div>
+                        <div className="grid grid-cols-4 gap-1">
+                            {[
+                              { val: 60, label: '1j' },
+                              { val: 360, label: '6j' },
+                              { val: 1440, label: '24j' },
+                              { val: 0, label: 'Semua' }
+                            ].map(opt => (
+                              <button
+                                key={opt.val}
+                                type="button"
+                                onClick={() => {
+                                  const next = { ...interpolationSettings, maxGapMinutes: opt.val };
+                                  setInterpolationSettings(next);
+                                  if (next.enabled) {
+                                    runInterpolation(next);
+                                  }
+                                }}
+                                className={`py-1 rounded text-[10px] font-bold transition-colors ${
+                                  interpolationSettings.maxGapMinutes === opt.val
+                                    ? 'bg-rose-600 text-white'
+                                    : 'bg-white text-rose-800 border border-rose-200 hover:bg-rose-100'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                        </div>
+                    </div>
                 </div>
              </div>
 
@@ -7064,19 +7154,53 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
                     </div>
                     <div className="bg-white p-2 rounded-xl border border-slate-200 shadow-xs">
                       <div className="text-[9px] font-bold text-slate-400 uppercase">{dbTargetTable === 'validdata' ? 'Intp' : 'Interpolation'}</div>
-                      <div className="font-mono font-bold text-rose-700 truncate mt-0.5" title={selectedInterpolatedKeys[0] || (dbTargetTable === 'validdata' ? 'NULL' : '0.0 (Default)')}>
-                        {selectedInterpolatedKeys[0] || <span className="text-slate-300 font-normal">{dbTargetTable === 'validdata' ? 'NULL' : '0.0 (Default)'}</span>}
-                      </div>
+                      {(() => {
+                        const interpColMeta = getActiveValidDataSchemaColumns().find((c: any) => {
+                          const fl = c.Field.toLowerCase();
+                          return fl === 'intp' || fl === 'interpolation';
+                        });
+                        const fallbackDisp = interpColMeta?.Null === 'NO' ? '0.0 (NOT NULL)' : 'NULL';
+                        return (
+                          <div className="font-mono font-bold text-rose-700 truncate mt-0.5" title={selectedInterpolatedKeys[0] || fallbackDisp}>
+                            {selectedInterpolatedKeys[0] || <span className="text-slate-300 font-normal">{fallbackDisp}</span>}
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
-                  {dbTargetTable === 'validdata' && (
-                    <div className="text-[10px] text-slate-500 font-mono pt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
-                      <span>Kolom aktif:</span>
-                      <span className="text-slate-700 font-semibold">
-                        {getActiveValidDataSchemaColumns().map(c => c.Field).join(', ')}
-                      </span>
-                    </div>
-                  )}
+                  {(() => {
+                    const activeCols = getActiveValidDataSchemaColumns();
+                    const interpColMeta = activeCols.find((c: any) => c.Field.toLowerCase() === 'interpolation' || c.Field.toLowerCase() === 'intp');
+                    return (
+                      <>
+                        {interpColMeta?.Null === 'NO' && (
+                          <div className="mt-2 p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[10.5px] text-amber-900 leading-relaxed flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                            <div>
+                              <strong>Catatan Skema DB:</strong> Kolom <code className="font-mono font-bold">{interpColMeta.Field}</code> pada tabel <code className="font-mono font-bold">{dbTargetTable}</code> di database Anda saat ini bertipe <code className="font-mono font-bold">NOT NULL</code>, sehingga sisa gap yang belum terinterpolasi akan ditulis sebagai <code className="font-mono font-bold">0</code> (berbeda dengan <code className="font-mono font-bold">combination</code> yang mengizinkan <code className="font-mono font-bold">NULL</code>).
+                            </div>
+                            {isDbConnected && (
+                              <button
+                                type="button"
+                                disabled={isUpdatingNullableCol}
+                                onClick={handleMakeInterpNullable}
+                                className="shrink-0 px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-[10px] font-bold transition-colors disabled:opacity-60"
+                              >
+                                {isUpdatingNullableCol ? 'Mengubah...' : `Ubah ${interpColMeta.Field} ke DEFAULT NULL`}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                        {dbTargetTable === 'validdata' && (
+                          <div className="text-[10px] text-slate-500 font-mono pt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
+                            <span>Kolom aktif:</span>
+                            <span className="text-slate-700 font-semibold">
+                              {activeCols.map(c => c.Field).join(', ')}
+                            </span>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
 
                 {/* Metadata & SQL Parameters Form */}
