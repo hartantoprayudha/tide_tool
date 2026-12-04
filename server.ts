@@ -201,9 +201,52 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
   return digits.padEnd(14, '0');
 }
 
+function parseStrictInteger(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && Number.isSafeInteger(value) ? value : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^-?\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function normalizeAnchorDatetime(startDateVal: unknown, targetMinute: number): string {
+  const safeMin = String(targetMinute).padStart(2, '0');
+  if (typeof startDateVal === 'string' && startDateVal.trim()) {
+    const m = startDateVal.trim().match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{2})/);
+    if (m) {
+      return `${m[1]} ${m[2]}:${safeMin}:00`;
+    }
+  }
+  return `2000-01-01 00:${safeMin}:00`;
+}
+
+function deduplicateRowsByMinute(rows: any[]): any[] {
+  if (!Array.isArray(rows) || rows.length <= 1) return rows;
+  const result: any[] = [];
+  let lastMinuteKey = '';
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const tsRaw = row?.TimeStamp ?? row?.Timestamp;
+    if (tsRaw) {
+      const minuteKey = String(tsRaw).slice(0, 16);
+      if (minuteKey === lastMinuteKey) {
+        continue;
+      }
+      lastMinuteKey = minuteKey;
+    }
+    result.push(row);
+  }
+  return result;
+}
+
   // API POST route to fetch data from dynamic connection with auto-repair support
   app.post("/api/db/connect", async (req, res) => {
-    const { table, station, startDate, endDate, queryOverride } = req.body;
+    const { table, station, startDate, endDate, queryOverride, intervalMinutes, targetMinute } = req.body;
     const cfg = resolveDbConfig(req.body);
     const configError = validateDbConfig(cfg);
     if (configError) {
@@ -213,6 +256,36 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
     const safeTable = sanitizeTableName(table);
     if (!safeTable) {
       return res.status(400).json({ success: false, error: "Nama tabel tidak valid." });
+    }
+
+    const hasCustomOverride = Boolean(queryOverride && typeof queryOverride === 'string' && queryOverride.trim());
+    const isMainTimeSeriesTable = safeTable === 'validdata' || safeTable === 'validdata2' || safeTable === 'data_vsat5';
+
+    let validIntervalMinutes = 60;
+    let validTargetMinute = 0;
+
+    if (!hasCustomOverride && isMainTimeSeriesTable) {
+      if (intervalMinutes !== undefined && intervalMinutes !== null && intervalMinutes !== '') {
+        const parsedInterval = parseStrictInteger(intervalMinutes);
+        if (parsedInterval === null || parsedInterval < 1 || parsedInterval > 43200) {
+          return res.status(400).json({
+            success: false,
+            error: "Interval data harus berupa bilangan bulat (integer) minimal 1 menit dan maksimal 43200 menit."
+          });
+        }
+        validIntervalMinutes = parsedInterval;
+      }
+
+      if (targetMinute !== undefined && targetMinute !== null && targetMinute !== '') {
+        const parsedMinute = parseStrictInteger(targetMinute);
+        if (parsedMinute === null || parsedMinute < 0 || parsedMinute > 59) {
+          return res.status(400).json({
+            success: false,
+            error: "Kustomisasi menit ke-berapa harus berupa bilangan bulat (integer) antara 0 sampai 59."
+          });
+        }
+        validTargetMinute = parsedMinute;
+      }
     }
 
     let connection;
@@ -244,13 +317,13 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
         return res.json({ success: true, data: rows });
       }
 
-      if (queryOverride && typeof queryOverride === 'string' && queryOverride.trim()) {
-        const trimmedOverride = queryOverride.trim();
+      if (hasCustomOverride) {
+        const trimmedOverride = String(queryOverride).trim();
         if (!/^\s*select\b/i.test(trimmedOverride)) {
           return res.status(400).json({ success: false, error: "Hanya query SELECT yang diperbolehkan pada menu Import Data." });
         }
         query = trimmedOverride;
-      } else if (safeTable === 'validdata' || safeTable === 'validdata2' || safeTable === 'data_vsat5') {
+      } else if (isMainTimeSeriesTable) {
         // Syntax MySQL dinamis cepat menggunakan clustered B-Tree primary key recID
         const stCode = getStationCode(station).replace(/[^a-zA-Z0-9_-]/g, '') || '20';
         const startDigits = formatTo14Digits(startDate, false);
@@ -258,14 +331,29 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
         const startRecId = `${stCode}${startDigits}`;
         const endRecId = `${stCode}${endDigits}`;
 
-        query = `SELECT * FROM \`${safeTable}\` WHERE recID BETWEEN ? AND ? ORDER BY recID ASC`;
         params.push(startRecId, endRecId);
+
+        let intervalClause = '';
+        if (validIntervalMinutes === 60) {
+          intervalClause = ' AND MINUTE(TimeStamp) = ?';
+          params.push(validTargetMinute);
+        } else if (validIntervalMinutes > 1 && 60 % validIntervalMinutes === 0) {
+          intervalClause = ' AND MOD(MINUTE(TimeStamp) - ? + 60, ?) = 0';
+          params.push(validTargetMinute, validIntervalMinutes);
+        } else if (validIntervalMinutes > 1) {
+          const anchorTs = normalizeAnchorDatetime(startDate, validTargetMinute);
+          intervalClause = " AND MOD(TIMESTAMPDIFF(MINUTE, ?, DATE_FORMAT(TimeStamp, '%Y-%m-%d %H:%i:00')), ?) = 0";
+          params.push(anchorTs, validIntervalMinutes);
+        }
+
+        query = `SELECT * FROM \`${safeTable}\` WHERE recID BETWEEN ? AND ?${intervalClause} ORDER BY recID ASC`;
       }
 
       console.log(`[DB Connect] Menjalankan query (${safeTable})`);
       
       try {
-        const [rows] = await connection.query(query, params);
+        const [rawRows]: any = await connection.query(query, params);
+        const rows = !hasCustomOverride && isMainTimeSeriesTable ? deduplicateRowsByMinute(rawRows) : rawRows;
         res.json({ success: true, data: rows });
       } catch (queryErr: any) {
         const errStr = (queryErr.message || '') + ' ' + (queryErr.code || '');
@@ -281,7 +369,8 @@ function formatTo14Digits(dateVal: any, isEnd: boolean = false): string {
             console.log(`[Auto-Repair] Hasil REPAIR TABLE ${safeTable}:`, repairRows);
 
             // Coba query ulang setelah perbaikan
-            const [retryRows] = await connection.query(query, params);
+            const [rawRetryRows]: any = await connection.query(query, params);
+            const retryRows = !hasCustomOverride && isMainTimeSeriesTable ? deduplicateRowsByMinute(rawRetryRows) : rawRetryRows;
             return res.json({
               success: true,
               data: retryRows,

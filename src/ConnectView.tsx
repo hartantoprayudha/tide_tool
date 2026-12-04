@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Database, AlertCircle, CheckCircle2, RotateCw, Table as TableIcon, Calendar, MapPin, Download, ChevronDown, Search, Server, Radio, Wrench, AlertTriangle, ShieldCheck, Terminal, Copy, Check, Sparkles, PlusCircle } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { Database, AlertCircle, CheckCircle2, RotateCw, Table as TableIcon, Calendar, Clock, MapPin, Download, ChevronDown, Search, Server, Radio, Wrench, AlertTriangle, ShieldCheck, Terminal, Copy, Check, Sparkles, PlusCircle } from 'lucide-react';
 import { format, startOfWeek, endOfWeek, startOfMonth, endOfMonth, startOfYear, endOfYear, subHours, subDays, subMonths, startOfDay, endOfDay } from 'date-fns';
 import { registerDbStations, getAllStations, syncStationListFromDb, findStationByNameOrId } from './tideStations';
 
@@ -40,6 +40,33 @@ function to14Digits(val: string, isEnd = false): string {
   return digits.padEnd(14, '0');
 }
 
+function parseStrictIntString(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+function buildFetchSchedulePreview(intervalMinutes: number, targetMinute: number, startDateStr: string): string {
+  let baseHour = 0;
+  if (startDateStr) {
+    const match = startDateStr.match(/T(\d{2})/);
+    if (match && match[1]) {
+      baseHour = Number(match[1]) || 0;
+    }
+  }
+  const samples: string[] = [];
+  const baseTotalMins = baseHour * 60 + targetMinute;
+  const step = Math.max(1, intervalMinutes);
+  for (let i = 0; i < 4; i++) {
+    const totalMins = (baseTotalMins + i * step) % 1440;
+    const hh = String(Math.floor(totalMins / 60)).padStart(2, '0');
+    const mm = String(totalMins % 60).padStart(2, '0');
+    samples.push(`${hh}:${mm}`);
+  }
+  return samples.join(', ');
+}
+
 export default function ConnectView({ 
   onDataLoaded, 
   onStationMetaLoaded,
@@ -67,6 +94,10 @@ export default function ConnectView({
   const [startDate, setStartDate] = useState('2025-01-01T00:00');
   const [endDate, setEndDate] = useState('2026-01-01T00:00');
   const [activePreset, setActivePreset] = useState<string>('year_2025');
+  const [intervalPreset, setIntervalPreset] = useState<string>('60');
+  const [intervalMinutesInput, setIntervalMinutesInput] = useState<string>('60');
+  const [targetMinuteInput, setTargetMinuteInput] = useState<string>('0');
+  const customIntervalInputRef = useRef<HTMLInputElement | null>(null);
   const [isCustomQuery, setIsCustomQuery] = useState(false);
   const [customQueryText, setCustomQueryText] = useState('');
   
@@ -79,13 +110,48 @@ export default function ConnectView({
   const [connStatus, setConnStatus] = useState<'idle' | 'success' | 'error'>('idle');
   const [timePresetMenuPos, setTimePresetMenuPos] = useState<{ x: number, y: number } | null>(null);
 
-  // Perhitungan syntax query MySQL dinamis cepat (range scan index recID)
+  const parsedIntervalMinutes = parseStrictIntString(intervalMinutesInput);
+  let intervalValidationError = '';
+  if (!intervalMinutesInput.trim()) {
+    intervalValidationError = 'Interval data wajib diisi (angka integer minimal 1 menit).';
+  } else if (parsedIntervalMinutes === null) {
+    intervalValidationError = 'Interval tidak valid: hanya angka bulat (integer) positif yang diperbolehkan.';
+  } else if (parsedIntervalMinutes < 1 || parsedIntervalMinutes > 43200) {
+    intervalValidationError = 'Interval harus antara 1 sampai 43200 menit.';
+  }
+
+  const parsedTargetMinute = parseStrictIntString(targetMinuteInput);
+  let targetMinuteValidationError = '';
+  if (!targetMinuteInput.trim()) {
+    targetMinuteValidationError = 'Menit target wajib diisi (angka integer 0–59).';
+  } else if (parsedTargetMinute === null) {
+    targetMinuteValidationError = 'Menit target tidak valid: hanya angka bulat (integer) 0–59 yang diperbolehkan.';
+  } else if (parsedTargetMinute < 0 || parsedTargetMinute > 59) {
+    targetMinuteValidationError = 'Menit target harus berupa integer antara 0 sampai 59.';
+  }
+
+  const effectiveIntervalMinutes = !intervalValidationError && parsedIntervalMinutes !== null ? parsedIntervalMinutes : 60;
+  const effectiveTargetMinute = !targetMinuteValidationError && parsedTargetMinute !== null ? parsedTargetMinute : 0;
+
+  // Perhitungan syntax query MySQL dinamis cepat (range scan index recID + filter interval)
   const currentStCode = extractStationCode(stationQuery);
   const currentStartDigits = to14Digits(startDate, false);
   const currentEndDigits = to14Digits(endDate, true);
   const currentStartRecId = `${currentStCode}${currentStartDigits}`;
   const currentEndRecId = `${currentStCode}${currentEndDigits}`;
-  const dynamicValidDataQuery = `select * FROM ${selectedTable} WHERE recID BETWEEN '${currentStartRecId}' AND '${currentEndRecId}' ORDER BY recID ASC`;
+  let intervalSqlClause = '';
+  if (effectiveIntervalMinutes === 60) {
+    intervalSqlClause = ` AND MINUTE(TimeStamp) = ${effectiveTargetMinute}`;
+  } else if (effectiveIntervalMinutes > 1 && 60 % effectiveIntervalMinutes === 0) {
+    intervalSqlClause = ` AND MOD(MINUTE(TimeStamp) - ${effectiveTargetMinute} + 60, ${effectiveIntervalMinutes}) = 0`;
+  } else if (effectiveIntervalMinutes > 1) {
+    const startMatch = startDate.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{2})/);
+    const anchorPreview = startMatch
+      ? `${startMatch[1]} ${startMatch[2]}:${String(effectiveTargetMinute).padStart(2, '0')}:00`
+      : `2000-01-01 00:${String(effectiveTargetMinute).padStart(2, '0')}:00`;
+    intervalSqlClause = ` AND MOD(TIMESTAMPDIFF(MINUTE, '${anchorPreview}', DATE_FORMAT(TimeStamp, '%Y-%m-%d %H:%i:00')), ${effectiveIntervalMinutes}) = 0`;
+  }
+  const dynamicValidDataQuery = `select * FROM ${selectedTable} WHERE recID BETWEEN '${currentStartRecId}' AND '${currentEndRecId}'${intervalSqlClause} ORDER BY recID ASC`;
   const currentValidDataQuery = isCustomQuery && customQueryText.trim() ? customQueryText.trim() : dynamicValidDataQuery;
 
   // Table Repair & Maintenance States
@@ -355,6 +421,15 @@ export default function ConnectView({
   };
 
   const handleFetchData = async () => {
+    const queryOverride = (isCustomQuery && customQueryText.trim())
+      ? customQueryText.trim()
+      : undefined;
+
+    if (!queryOverride && (intervalValidationError || (parsedIntervalMinutes !== 1 && targetMinuteValidationError))) {
+      setError(intervalValidationError || targetMinuteValidationError);
+      return;
+    }
+
     setIsLoading(true);
     setFetchProgress(8);
     setFetchStage(`Mengambil data dari tabel ${selectedTable}...`);
@@ -383,10 +458,6 @@ export default function ConnectView({
 
     try {
       // Fetch stationlist (if needed) and main data query concurrently
-      const queryOverride = (isCustomQuery && customQueryText.trim())
-        ? customQueryText.trim()
-        : undefined;
-
       const stationFetchPromise = fetch('/api/db/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -407,7 +478,10 @@ export default function ConnectView({
             station: stationQuery,
             startDate: formattedStart,
             endDate: formattedEnd,
-            queryOverride
+            ...(queryOverride ? { queryOverride } : {
+              intervalMinutes: parsedIntervalMinutes ?? 60,
+              targetMinute: parsedIntervalMinutes === 1 ? 0 : (parsedTargetMinute ?? 0)
+            })
         })
       }).then(r => r.json());
 
@@ -1127,6 +1201,177 @@ export default function ConnectView({
               </div>
             </div>
 
+            {/* Interval Data & Custom Target Minute Selector */}
+            <div className="md:col-span-2 p-4 bg-slate-50/90 rounded-xl border border-slate-200 space-y-3.5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                <label className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
+                  <Clock size={14} className="text-sky-600" />
+                  <span>Interval Fetching Data & Menit Target</span>
+                </label>
+                <span className="text-[11px] font-medium text-slate-500">
+                  {effectiveIntervalMinutes === 1
+                    ? 'Mengambil setiap 1 menit (:00 s.d. :59)'
+                    : `Setiap ${effectiveIntervalMinutes} menit pada menit ke-${effectiveTargetMinute} (contoh: ${buildFetchSchedulePreview(effectiveIntervalMinutes, effectiveTargetMinute, startDate)})`}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {/* Left: Interval in Minutes */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider">Interval Data (Menit)</span>
+                    <span className="text-[10px] text-slate-400 font-medium">Default: 60 menit (Integer &ge; 1)</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[
+                      { value: '1', label: '1 mnt' },
+                      { value: '5', label: '5 mnt' },
+                      { value: '10', label: '10 mnt' },
+                      { value: '15', label: '15 mnt' },
+                      { value: '30', label: '30 mnt' },
+                      { value: '60', label: '60 mnt' }
+                    ].map(opt => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => {
+                          setIntervalPreset(opt.value);
+                          setIntervalMinutesInput(opt.value);
+                          setIsCustomQuery(false);
+                          setError('');
+                        }}
+                        className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                          intervalPreset === opt.value
+                            ? 'bg-sky-600 text-white shadow-xs'
+                            : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIntervalPreset('custom');
+                        setIsCustomQuery(false);
+                        setTimeout(() => customIntervalInputRef.current?.focus(), 0);
+                      }}
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                        intervalPreset === 'custom'
+                          ? 'bg-sky-600 text-white shadow-xs'
+                          : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200'
+                      }`}
+                    >
+                      Custom
+                    </button>
+                  </div>
+
+                  <div className="relative">
+                    <input
+                      ref={customIntervalInputRef}
+                      type="text"
+                      inputMode="numeric"
+                      value={intervalMinutesInput}
+                      onChange={e => {
+                        const nextVal = e.target.value;
+                        setIntervalMinutesInput(nextVal);
+                        setIsCustomQuery(false);
+                        const trimmed = nextVal.trim();
+                        if (['1', '5', '10', '15', '30', '60'].includes(trimmed)) {
+                          setIntervalPreset(trimmed);
+                        } else {
+                          setIntervalPreset('custom');
+                        }
+                      }}
+                      placeholder="60"
+                      className={`w-full bg-white border rounded-lg pl-3 pr-16 py-2 text-sm font-mono font-bold outline-none focus:ring-2 ${
+                        intervalValidationError
+                          ? 'border-red-400 text-red-700 focus:ring-red-400'
+                          : 'border-slate-200 text-slate-700 focus:ring-sky-500'
+                      }`}
+                    />
+                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400 pointer-events-none">
+                      menit
+                    </span>
+                  </div>
+                  {intervalValidationError && (
+                    <p className="text-[11px] font-semibold text-red-600">{intervalValidationError}</p>
+                  )}
+                </div>
+
+                {/* Right: Target Minute (menit ke berapa) */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider">Pada Menit Ke- (0–59)</span>
+                    <span className="text-[10px] text-slate-400 font-medium">Default: 0 (Integer 0–59)</span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[
+                      { value: '0', label: ':00' },
+                      { value: '15', label: ':15' },
+                      { value: '30', label: ':30' },
+                      { value: '45', label: ':45' }
+                    ].map(minOpt => (
+                      <button
+                        key={minOpt.value}
+                        type="button"
+                        disabled={effectiveIntervalMinutes === 1}
+                        onClick={() => {
+                          setTargetMinuteInput(minOpt.value);
+                          setIsCustomQuery(false);
+                          setError('');
+                        }}
+                        className={`px-2.5 py-1.5 rounded-lg text-xs font-mono font-bold transition-all disabled:opacity-45 disabled:cursor-not-allowed ${
+                          targetMinuteInput.trim() === minOpt.value && effectiveIntervalMinutes !== 1
+                            ? 'bg-sky-600 text-white shadow-xs'
+                            : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200'
+                        }`}
+                      >
+                        {minOpt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="relative">
+                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400 pointer-events-none">
+                      Menit ke-
+                    </span>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      disabled={effectiveIntervalMinutes === 1}
+                      value={targetMinuteInput}
+                      onChange={e => {
+                        setTargetMinuteInput(e.target.value);
+                        setIsCustomQuery(false);
+                      }}
+                      placeholder="0"
+                      className={`w-full bg-white border rounded-lg pl-20 pr-24 py-2 text-sm font-mono font-bold outline-none focus:ring-2 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed ${
+                        targetMinuteValidationError && effectiveIntervalMinutes !== 1
+                          ? 'border-red-400 text-red-700 focus:ring-red-400'
+                          : 'border-slate-200 text-slate-700 focus:ring-sky-500'
+                      }`}
+                    />
+                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-mono font-semibold text-slate-400 pointer-events-none">
+                      (0 s.d. 59)
+                    </span>
+                  </div>
+                  {effectiveIntervalMinutes === 1 ? (
+                    <p className="text-[11px] text-slate-500">
+                      Pada interval 1 menit, seluruh data tiap menit akan diambil otomatis.
+                    </p>
+                  ) : targetMinuteValidationError ? (
+                    <p className="text-[11px] font-semibold text-red-600">{targetMinuteValidationError}</p>
+                  ) : (
+                    <p className="text-[11px] text-slate-500">
+                      Isi angka integer <code className="font-mono font-bold text-slate-700">0–59</code> untuk menentukan menit pengambilan data.
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+
             {/* SQL Query Syntax Preview for validdata / validdata2 / data_vsat5 */}
             {(selectedTable === 'validdata' || selectedTable === 'validdata2' || selectedTable === 'data_vsat5') && (
               <div className="md:col-span-2 mt-1 p-4 bg-slate-900 rounded-xl border border-slate-800 text-slate-200 shadow-inner">
@@ -1138,6 +1383,9 @@ export default function ConnectView({
                     </span>
                     <span className="text-[10px] bg-sky-950 text-sky-300 border border-sky-800 px-2 py-0.5 rounded font-mono font-normal">
                       Stasiun {currentStCode} &bull; {selectedTable}
+                    </span>
+                    <span className="text-[10px] bg-slate-800 text-amber-300 border border-slate-700 px-2 py-0.5 rounded font-mono font-normal">
+                      Interval {effectiveIntervalMinutes} mnt{effectiveIntervalMinutes > 1 ? ` • Menit :${String(effectiveTargetMinute).padStart(2, '0')}` : ''}
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
@@ -1413,7 +1661,7 @@ export default function ConnectView({
             )}
             <button 
               onClick={handleFetchData}
-              disabled={isLoading || isRepairing}
+              disabled={isLoading || isRepairing || (!isCustomQuery && Boolean(intervalValidationError || (parsedIntervalMinutes !== 1 && targetMinuteValidationError)))}
               className="flex items-center gap-2 px-6 py-3 bg-[#1e293b] hover:bg-black text-white rounded-xl text-sm font-black tracking-widest uppercase transition-colors shadow-md disabled:opacity-70 disabled:cursor-not-allowed"
             >
               <Download size={18} />
