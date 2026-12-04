@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Database, AlertCircle, CheckCircle2, RotateCw, Table as TableIcon, Calendar, Clock, MapPin, Download, ChevronDown, Search, Server, Radio, Wrench, AlertTriangle, ShieldCheck, Terminal, Copy, Check, Sparkles, PlusCircle } from 'lucide-react';
+import { Database, AlertCircle, CheckCircle2, RotateCw, Table as TableIcon, Calendar, Clock, Layers, MapPin, Download, ChevronDown, Search, Server, Radio, Wrench, AlertTriangle, ShieldCheck, Terminal, Copy, Check, Sparkles, PlusCircle } from 'lucide-react';
 import { format, startOfWeek, endOfWeek, startOfMonth, endOfMonth, startOfYear, endOfYear, subHours, subDays, subMonths, startOfDay, endOfDay } from 'date-fns';
 import { registerDbStations, getAllStations, syncStationListFromDb, findStationByNameOrId } from './tideStations';
 
@@ -67,6 +67,69 @@ function buildFetchSchedulePreview(intervalMinutes: number, targetMinute: number
   return samples.join(', ');
 }
 
+interface WaterColumnOption {
+  col: string;
+  label: string;
+  subtitle?: string;
+}
+
+const NON_WATER_LEVEL_COLS = new Set([
+  'recid', 'stationid', 'timestamp',
+  'createdata', 'createby', 'last_update', 'updateby',
+  'prediction', 'source', 'operator', 'remark'
+]);
+
+const DEFAULT_WATER_COLUMNS_BY_TABLE: Record<string, WaterColumnOption[]> = {
+  validdata: [
+    { col: 'Sensor1', label: 'Sensor 1', subtitle: 'Sensor1' },
+    { col: 'Sensor2', label: 'Sensor 2', subtitle: 'Sensor2' },
+    { col: 'Sensor3', label: 'Sensor 3', subtitle: 'Sensor3' },
+    { col: 'combination', label: 'Combination', subtitle: 'combination' },
+    { col: 'Intp', label: 'Intp', subtitle: 'Intp' }
+  ],
+  validdata2: [
+    { col: 'Sensor1', label: 'Sensor 1', subtitle: 'Sensor1' },
+    { col: 'Sensor2', label: 'Sensor 2', subtitle: 'Sensor2' },
+    { col: 'Sensor3', label: 'Sensor 3', subtitle: 'Sensor3' },
+    { col: 'combination', label: 'Combination', subtitle: 'combination' },
+    { col: 'Interpolation', label: 'Intp', subtitle: 'Interpolation' }
+  ],
+  data_vsat5: [
+    { col: 'Sensor1', label: 'Sensor 1', subtitle: 'Sensor1' },
+    { col: 'Sensor2', label: 'Sensor 2', subtitle: 'Sensor2' },
+    { col: 'Sensor3', label: 'Sensor 3', subtitle: 'Sensor3' },
+    { col: 'combination', label: 'Combination', subtitle: 'combination' }
+  ]
+};
+
+function formatWaterColumnOption(fieldName: string): WaterColumnOption {
+  const lower = fieldName.toLowerCase();
+  if (lower === 'sensor1') return { col: fieldName, label: 'Sensor 1', subtitle: fieldName };
+  if (lower === 'sensor2') return { col: fieldName, label: 'Sensor 2', subtitle: fieldName };
+  if (lower === 'sensor3') return { col: fieldName, label: 'Sensor 3', subtitle: fieldName };
+  if (lower === 'combination') return { col: fieldName, label: 'Combination', subtitle: fieldName };
+  if (lower === 'intp') return { col: fieldName, label: 'Intp', subtitle: fieldName };
+  if (lower === 'interpolation') return { col: fieldName, label: 'Intp', subtitle: fieldName };
+  return { col: fieldName, label: fieldName, subtitle: fieldName };
+}
+
+function extractWaterColumnsFromDescribe(columns: any[]): WaterColumnOption[] {
+  const result: WaterColumnOption[] = [];
+  for (const row of columns) {
+    const fieldName = String(row?.Field || '').trim();
+    if (!fieldName) continue;
+    const lower = fieldName.toLowerCase();
+    if (NON_WATER_LEVEL_COLS.has(lower) || lower.startsWith('ercd')) continue;
+    const fieldType = String(row?.Type || '').toLowerCase();
+    const isStandardWaterCol = /^(sensor\d+|combination|intp|interpolation)$/i.test(fieldName);
+    const isNumericCol = !fieldType || fieldType.includes('double') || fieldType.includes('float') || fieldType.includes('decimal') || fieldType.includes('real') || fieldType.includes('numeric') || fieldType.includes('int');
+    if (isStandardWaterCol || isNumericCol) {
+      result.push(formatWaterColumnOption(fieldName));
+    }
+  }
+  return result;
+}
+
 export default function ConnectView({ 
   onDataLoaded, 
   onStationMetaLoaded,
@@ -97,6 +160,9 @@ export default function ConnectView({
   const [intervalPreset, setIntervalPreset] = useState<string>('60');
   const [intervalMinutesInput, setIntervalMinutesInput] = useState<string>('60');
   const [targetMinuteInput, setTargetMinuteInput] = useState<string>('0');
+  const [availableWaterColumns, setAvailableWaterColumns] = useState<WaterColumnOption[]>(DEFAULT_WATER_COLUMNS_BY_TABLE.validdata);
+  const [selectedDataColumns, setSelectedDataColumns] = useState<string[]>(DEFAULT_WATER_COLUMNS_BY_TABLE.validdata.map(c => c.col));
+  const [isLoadingColumns, setIsLoadingColumns] = useState(false);
   const customIntervalInputRef = useRef<HTMLInputElement | null>(null);
   const [isCustomQuery, setIsCustomQuery] = useState(false);
   const [customQueryText, setCustomQueryText] = useState('');
@@ -133,7 +199,14 @@ export default function ConnectView({
   const effectiveIntervalMinutes = !intervalValidationError && parsedIntervalMinutes !== null ? parsedIntervalMinutes : 60;
   const effectiveTargetMinute = !targetMinuteValidationError && parsedTargetMinute !== null ? parsedTargetMinute : 0;
 
-  // Perhitungan syntax query MySQL dinamis cepat (range scan index recID + filter interval)
+  const isAllWaterColumnsSelected =
+    availableWaterColumns.length > 0 &&
+    availableWaterColumns.every(opt => selectedDataColumns.includes(opt.col));
+  const columnsValidationError = selectedDataColumns.length === 0
+    ? 'Pilih minimal 1 kolom data tinggi muka untuk difetching.'
+    : '';
+
+  // Perhitungan syntax query MySQL dinamis cepat (range scan index recID + filter interval + kolom terpilih)
   const currentStCode = extractStationCode(stationQuery);
   const currentStartDigits = to14Digits(startDate, false);
   const currentEndDigits = to14Digits(endDate, true);
@@ -151,7 +224,10 @@ export default function ConnectView({
       : `2000-01-01 00:${String(effectiveTargetMinute).padStart(2, '0')}:00`;
     intervalSqlClause = ` AND MOD(TIMESTAMPDIFF(MINUTE, '${anchorPreview}', DATE_FORMAT(TimeStamp, '%Y-%m-%d %H:%i:00')), ${effectiveIntervalMinutes}) = 0`;
   }
-  const dynamicValidDataQuery = `select * FROM ${selectedTable} WHERE recID BETWEEN '${currentStartRecId}' AND '${currentEndRecId}'${intervalSqlClause} ORDER BY recID ASC`;
+  const selectPreviewCols = isAllWaterColumnsSelected || selectedDataColumns.length === 0
+    ? '*'
+    : `${selectedTable === 'validdata2' ? 'RecId, StationId, TimeStamp' : 'recID, StationID, TimeStamp'}, ${selectedDataColumns.join(', ')}`;
+  const dynamicValidDataQuery = `select ${selectPreviewCols} FROM ${selectedTable} WHERE recID BETWEEN '${currentStartRecId}' AND '${currentEndRecId}'${intervalSqlClause} ORDER BY recID ASC`;
   const currentValidDataQuery = isCustomQuery && customQueryText.trim() ? customQueryText.trim() : dynamicValidDataQuery;
 
   // Table Repair & Maintenance States
@@ -366,6 +442,37 @@ export default function ConnectView({
     };
   };
 
+  const loadTableWaterColumns = async (tableName: string, authOverride?: any) => {
+    const fallbackCols = DEFAULT_WATER_COLUMNS_BY_TABLE[tableName] || DEFAULT_WATER_COLUMNS_BY_TABLE.validdata;
+    setIsLoadingColumns(true);
+    try {
+      const res = await fetch('/api/db/describe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(authOverride || buildAuthPayload()),
+          table: tableName
+        })
+      });
+      const descData = await res.json();
+      if (descData?.success && descData?.exists && Array.isArray(descData.columns)) {
+        const discovered = extractWaterColumnsFromDescribe(descData.columns);
+        if (discovered.length > 0) {
+          setAvailableWaterColumns(discovered);
+          setSelectedDataColumns(discovered.map(c => c.col));
+          return;
+        }
+      }
+      setAvailableWaterColumns(fallbackCols);
+      setSelectedDataColumns(fallbackCols.map(c => c.col));
+    } catch {
+      setAvailableWaterColumns(fallbackCols);
+      setSelectedDataColumns(fallbackCols.map(c => c.col));
+    } finally {
+      setIsLoadingColumns(false);
+    }
+  };
+
   const handleTestConnection = async () => {
     setIsTesting(true);
     setConnStatus('idle');
@@ -389,21 +496,26 @@ export default function ConnectView({
         localStorage.setItem('tide_db_connected', 'true');
         onConnectionChange?.(true, buildAuthPayload(effectiveHost, effectivePort));
         
-        try {
-          const stationRes = await fetch('/api/db/connect', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...buildAuthPayload(effectiveHost, effectivePort), table: 'stationlist', limit: 1000 })
-          });
-          const stationData = await stationRes.json();
-          if (stationData.success && Array.isArray(stationData.data)) {
-            registerDbStations(stationData.data);
-            const updated = getAllStations();
-            setStations(updated.map((s: any) => ({ id: s.id, name: s.name })));
-          }
-        } catch (e) {
-          console.warn("Could not fetch station list:", e);
-        }
+        await Promise.all([
+          (async () => {
+            try {
+              const stationRes = await fetch('/api/db/connect', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ...buildAuthPayload(effectiveHost, effectivePort), table: 'stationlist', limit: 1000 })
+              });
+              const stationData = await stationRes.json();
+              if (stationData.success && Array.isArray(stationData.data)) {
+                registerDbStations(stationData.data);
+                const updated = getAllStations();
+                setStations(updated.map((s: any) => ({ id: s.id, name: s.name })));
+              }
+            } catch (e) {
+              console.warn("Could not fetch station list:", e);
+            }
+          })(),
+          loadTableWaterColumns(selectedTable, buildAuthPayload(effectiveHost, effectivePort))
+        ]);
       } else {
         setConnStatus('error');
         setError(data.error || 'Gagal terhubung ke database.');
@@ -425,8 +537,8 @@ export default function ConnectView({
       ? customQueryText.trim()
       : undefined;
 
-    if (!queryOverride && (intervalValidationError || (parsedIntervalMinutes !== 1 && targetMinuteValidationError))) {
-      setError(intervalValidationError || targetMinuteValidationError);
+    if (!queryOverride && (intervalValidationError || (parsedIntervalMinutes !== 1 && targetMinuteValidationError) || columnsValidationError)) {
+      setError(intervalValidationError || targetMinuteValidationError || columnsValidationError);
       return;
     }
 
@@ -480,7 +592,8 @@ export default function ConnectView({
             endDate: formattedEnd,
             ...(queryOverride ? { queryOverride } : {
               intervalMinutes: parsedIntervalMinutes ?? 60,
-              targetMinute: parsedIntervalMinutes === 1 ? 0 : (parsedTargetMinute ?? 0)
+              targetMinute: parsedIntervalMinutes === 1 ? 0 : (parsedTargetMinute ?? 0),
+              ...(!isAllWaterColumnsSelected ? { selectedColumns: selectedDataColumns } : {})
             })
         })
       }).then(r => r.json());
@@ -1017,10 +1130,18 @@ export default function ConnectView({
                 <select 
                   value={selectedTable} 
                   onChange={e => {
-                    setSelectedTable(e.target.value);
+                    const nextTable = e.target.value;
+                    setSelectedTable(nextTable);
+                    setIsCustomQuery(false);
                     setError('');
                     setIsCrashedError(false);
                     setTableNotFound(false);
+                    const nextDefaults = DEFAULT_WATER_COLUMNS_BY_TABLE[nextTable] || DEFAULT_WATER_COLUMNS_BY_TABLE.validdata;
+                    setAvailableWaterColumns(nextDefaults);
+                    setSelectedDataColumns(nextDefaults.map(c => c.col));
+                    if (connStatus === 'success') {
+                      loadTableWaterColumns(nextTable);
+                    }
                   }}
                   className="w-full bg-slate-50 border border-slate-200 rounded-lg pl-10 pr-4 py-2.5 text-sm font-bold text-slate-700 outline-none focus:ring-2 focus:ring-sky-500 appearance-none cursor-pointer"
                 >
@@ -1372,11 +1493,97 @@ export default function ConnectView({
               </div>
             </div>
 
+            {/* Water Level Columns Selector */}
+            <div className="md:col-span-2 p-4 bg-slate-50/90 rounded-xl border border-slate-200 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
+                  <Layers size={14} className="text-sky-600" />
+                  <span>Data Tinggi Muka yang Di-fetch</span>
+                  {isLoadingColumns && <RotateCw size={12} className="animate-spin text-sky-600 ml-1" />}
+                </label>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-medium text-slate-500">
+                    {isAllWaterColumnsSelected
+                      ? `Semua data pada ${selectedTable} (${availableWaterColumns.length}/${availableWaterColumns.length})`
+                      : `${selectedDataColumns.length} dari ${availableWaterColumns.length} kolom dipilih`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedDataColumns(availableWaterColumns.map(c => c.col));
+                      setIsCustomQuery(false);
+                      setError('');
+                    }}
+                    disabled={isAllWaterColumnsSelected}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${
+                      isAllWaterColumnsSelected
+                        ? 'bg-sky-600 text-white shadow-xs cursor-default'
+                        : 'bg-white hover:bg-sky-50 text-sky-700 border border-sky-200'
+                    }`}
+                  >
+                    Semua (Default)
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                {availableWaterColumns.map(opt => {
+                  const isChecked = selectedDataColumns.includes(opt.col);
+                  return (
+                    <button
+                      key={opt.col}
+                      type="button"
+                      onClick={() => {
+                        setIsCustomQuery(false);
+                        setError('');
+                        setSelectedDataColumns(prev => {
+                          if (prev.includes(opt.col)) {
+                            return prev.filter(c => c !== opt.col);
+                          }
+                          const nextSet = new Set([...prev, opt.col]);
+                          return availableWaterColumns.map(item => item.col).filter(c => nextSet.has(c));
+                        });
+                      }}
+                      className={`inline-flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-bold border transition-all ${
+                        isChecked
+                          ? 'bg-sky-600 text-white border-sky-600 shadow-xs'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span
+                        className={`w-4 h-4 rounded flex items-center justify-center border ${
+                          isChecked
+                            ? 'bg-white text-sky-600 border-white'
+                            : 'bg-slate-50 border-slate-300 text-transparent'
+                        }`}
+                      >
+                        <Check size={12} strokeWidth={3} />
+                      </span>
+                      <span>{opt.label}</span>
+                      {opt.subtitle && opt.subtitle !== opt.label && (
+                        <span className={`font-mono text-[10px] ${isChecked ? 'text-sky-100' : 'text-slate-400'}`}>
+                          ({opt.subtitle})
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {columnsValidationError ? (
+                <p className="text-[11px] font-semibold text-red-600">{columnsValidationError}</p>
+              ) : (
+                <p className="text-[11px] text-slate-500">
+                  Secara default seluruh kolom tinggi muka pada tabel <code className="font-mono font-bold text-slate-700">{selectedTable}</code> akan ditarik. Klik item di atas jika ingin memilih sensor/kolom tertentu saja.
+                </p>
+              )}
+            </div>
+
             {/* SQL Query Syntax Preview for validdata / validdata2 / data_vsat5 */}
             {(selectedTable === 'validdata' || selectedTable === 'validdata2' || selectedTable === 'data_vsat5') && (
               <div className="md:col-span-2 mt-1 p-4 bg-slate-900 rounded-xl border border-slate-800 text-slate-200 shadow-inner">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono mb-2 font-bold uppercase tracking-wider">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="flex items-center gap-1.5 text-sky-400">
                       <Sparkles size={13} />
                       Syntax MySQL Dinamis (B-Tree Primary Key recID):
@@ -1386,6 +1593,9 @@ export default function ConnectView({
                     </span>
                     <span className="text-[10px] bg-slate-800 text-amber-300 border border-slate-700 px-2 py-0.5 rounded font-mono font-normal">
                       Interval {effectiveIntervalMinutes} mnt{effectiveIntervalMinutes > 1 ? ` • Menit :${String(effectiveTargetMinute).padStart(2, '0')}` : ''}
+                    </span>
+                    <span className="text-[10px] bg-slate-800 text-emerald-300 border border-slate-700 px-2 py-0.5 rounded font-mono font-normal">
+                      {isAllWaterColumnsSelected ? 'Semua Data Tinggi Muka' : `${selectedDataColumns.length} Kolom Terpilih`}
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
@@ -1661,7 +1871,7 @@ export default function ConnectView({
             )}
             <button 
               onClick={handleFetchData}
-              disabled={isLoading || isRepairing || (!isCustomQuery && Boolean(intervalValidationError || (parsedIntervalMinutes !== 1 && targetMinuteValidationError)))}
+              disabled={isLoading || isRepairing || (!isCustomQuery && Boolean(intervalValidationError || (parsedIntervalMinutes !== 1 && targetMinuteValidationError) || columnsValidationError))}
               className="flex items-center gap-2 px-6 py-3 bg-[#1e293b] hover:bg-black text-white rounded-xl text-sm font-black tracking-widest uppercase transition-colors shadow-md disabled:opacity-70 disabled:cursor-not-allowed"
             >
               <Download size={18} />

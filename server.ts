@@ -246,7 +246,7 @@ function deduplicateRowsByMinute(rows: any[]): any[] {
 
   // API POST route to fetch data from dynamic connection with auto-repair support
   app.post("/api/db/connect", async (req, res) => {
-    const { table, station, startDate, endDate, queryOverride, intervalMinutes, targetMinute } = req.body;
+    const { table, station, startDate, endDate, queryOverride, intervalMinutes, targetMinute, selectedColumns } = req.body;
     const cfg = resolveDbConfig(req.body);
     const configError = validateDbConfig(cfg);
     if (configError) {
@@ -263,6 +263,7 @@ function deduplicateRowsByMinute(rows: any[]): any[] {
 
     let validIntervalMinutes = 60;
     let validTargetMinute = 0;
+    let requestedWaterCols: string[] | null = null;
 
     if (!hasCustomOverride && isMainTimeSeriesTable) {
       if (intervalMinutes !== undefined && intervalMinutes !== null && intervalMinutes !== '') {
@@ -285,6 +286,29 @@ function deduplicateRowsByMinute(rows: any[]): any[] {
           });
         }
         validTargetMinute = parsedMinute;
+      }
+
+      if (selectedColumns !== undefined && selectedColumns !== null) {
+        if (!Array.isArray(selectedColumns) || selectedColumns.length === 0) {
+          return res.status(400).json({
+            success: false,
+            error: "Pilih minimal 1 kolom data tinggi muka untuk difetching."
+          });
+        }
+        const normalizedRequested: string[] = [];
+        for (const col of selectedColumns) {
+          if (typeof col !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(col.trim())) {
+            return res.status(400).json({
+              success: false,
+              error: "Nama kolom data tidak valid."
+            });
+          }
+          const trimmedCol = col.trim();
+          if (!normalizedRequested.some(c => c.toLowerCase() === trimmedCol.toLowerCase())) {
+            normalizedRequested.push(trimmedCol);
+          }
+        }
+        requestedWaterCols = normalizedRequested;
       }
     }
 
@@ -317,6 +341,7 @@ function deduplicateRowsByMinute(rows: any[]): any[] {
         return res.json({ success: true, data: rows });
       }
 
+      let intervalClause = '';
       if (hasCustomOverride) {
         const trimmedOverride = String(queryOverride).trim();
         if (!/^\s*select\b/i.test(trimmedOverride)) {
@@ -333,7 +358,6 @@ function deduplicateRowsByMinute(rows: any[]): any[] {
 
         params.push(startRecId, endRecId);
 
-        let intervalClause = '';
         if (validIntervalMinutes === 60) {
           intervalClause = ' AND MINUTE(TimeStamp) = ?';
           params.push(validTargetMinute);
@@ -349,13 +373,72 @@ function deduplicateRowsByMinute(rows: any[]): any[] {
         query = `SELECT * FROM \`${safeTable}\` WHERE recID BETWEEN ? AND ?${intervalClause} ORDER BY recID ASC`;
       }
 
+      const executeMainQuery = async () => {
+        let effectiveQuery = query;
+        if (!hasCustomOverride && isMainTimeSeriesTable && requestedWaterCols && requestedWaterCols.length > 0) {
+          const [descRows]: any = await connection!.query(`DESCRIBE \`${safeTable}\``);
+          const actualCols: string[] = Array.isArray(descRows)
+            ? descRows.map((r: any) => String(r.Field || '')).filter(Boolean)
+            : [];
+          const lowerToActual = new Map<string, string>();
+          for (const actualCol of actualCols) {
+            lowerToActual.set(actualCol.toLowerCase(), actualCol);
+          }
+
+          const resolvedSelectCols: string[] = [];
+          const pushIfActualExists = (candidateLower: string) => {
+            const matched = lowerToActual.get(candidateLower);
+            if (matched && !resolvedSelectCols.includes(matched)) {
+              resolvedSelectCols.push(matched);
+            }
+          };
+
+          // Sertakan kolom kunci, stasiun, dan waktu agar pemetaan seri waktu tetap utuh
+          pushIfActualExists('recid');
+          pushIfActualExists('stationid');
+          pushIfActualExists('timestamp');
+
+          let matchedWaterColCount = 0;
+          for (const reqCol of requestedWaterCols) {
+            const reqLower = reqCol.toLowerCase();
+            let matched = lowerToActual.get(reqLower);
+            if (!matched && reqLower === 'intp') {
+              matched = lowerToActual.get('interpolation');
+            } else if (!matched && reqLower === 'interpolation') {
+              matched = lowerToActual.get('intp');
+            }
+            if (matched) {
+              matchedWaterColCount++;
+              if (!resolvedSelectCols.includes(matched)) {
+                resolvedSelectCols.push(matched);
+              }
+            }
+          }
+
+          if (matchedWaterColCount === 0) {
+            const err: any = new Error(`Kolom data yang dipilih (${requestedWaterCols.join(', ')}) tidak ditemukan pada tabel '${safeTable}'.`);
+            err.isColumnValidationError = true;
+            throw err;
+          }
+
+          const selectColsSql = resolvedSelectCols.map(c => `\`${c}\``).join(', ');
+          effectiveQuery = `SELECT ${selectColsSql} FROM \`${safeTable}\` WHERE recID BETWEEN ? AND ?${intervalClause} ORDER BY recID ASC`;
+        }
+
+        const [rawRows]: any = await connection!.query(effectiveQuery, params);
+        return !hasCustomOverride && isMainTimeSeriesTable ? deduplicateRowsByMinute(rawRows) : rawRows;
+      };
+
       console.log(`[DB Connect] Menjalankan query (${safeTable})`);
       
       try {
-        const [rawRows]: any = await connection.query(query, params);
-        const rows = !hasCustomOverride && isMainTimeSeriesTable ? deduplicateRowsByMinute(rawRows) : rawRows;
+        const rows = await executeMainQuery();
         res.json({ success: true, data: rows });
       } catch (queryErr: any) {
+        if (queryErr?.isColumnValidationError) {
+          return res.status(400).json({ success: false, error: queryErr.message });
+        }
+
         const errStr = (queryErr.message || '') + ' ' + (queryErr.code || '');
         const isCrashed = errStr.toLowerCase().includes('marked as crashed') ||
                           queryErr.errno === 145 ||
@@ -369,8 +452,7 @@ function deduplicateRowsByMinute(rows: any[]): any[] {
             console.log(`[Auto-Repair] Hasil REPAIR TABLE ${safeTable}:`, repairRows);
 
             // Coba query ulang setelah perbaikan
-            const [rawRetryRows]: any = await connection.query(query, params);
-            const retryRows = !hasCustomOverride && isMainTimeSeriesTable ? deduplicateRowsByMinute(rawRetryRows) : rawRetryRows;
+            const retryRows = await executeMainQuery();
             return res.json({
               success: true,
               data: retryRows,
