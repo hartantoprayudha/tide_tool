@@ -5421,23 +5421,90 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
     const maxPoints = 2000;
     const step = count > maxPoints ? Math.ceil(count / maxPoints) : 1;
     const t0 = records[0].timestamp.getTime();
+    const checkCombined = !!combinationSettings?.enabled;
+    const checkInterpolated = !!interpolationSettings?.enabled;
     
     const sampled = [];
     for (let i = startIdx; i <= endIdx; i += step) {
       const r = records[i];
-      const timeMs = r.timestamp.getTime();
+      let bucketRecord = r;
+
+      if (step > 1) {
+        const bEnd = Math.min(endIdx, i + step - 1);
+        let mergedSamples = r.allSamples ? { ...r.allSamples } : undefined;
+        let mergedRaw = r.raw;
+        let mergedFiltered = r.filtered;
+        let mergedCombined = r.combined;
+        let mergedInterpolated = r.interpolated;
+
+        const missingSensors = (availableSensors as string[]).filter((s) => {
+          const v = mergedSamples?.[s];
+          return typeof v !== 'number' || !Number.isFinite(v);
+        });
+        let needRaw = typeof mergedRaw !== 'number' || !Number.isFinite(mergedRaw);
+        let needFiltered = typeof mergedFiltered !== 'number' || !Number.isFinite(mergedFiltered);
+        let needCombined = checkCombined && (typeof mergedCombined !== 'number' || !Number.isFinite(mergedCombined));
+        let needInterpolated = checkInterpolated && (typeof mergedInterpolated !== 'number' || !Number.isFinite(mergedInterpolated));
+
+        if (missingSensors.length > 0 || needRaw || needFiltered || needCombined || needInterpolated) {
+          const remainingSensors = new Set(missingSensors);
+          for (let k = i + 1; k <= bEnd; k++) {
+            const cand = records[k];
+            if (!cand) continue;
+            if (needRaw && typeof cand.raw === 'number' && Number.isFinite(cand.raw)) {
+              mergedRaw = cand.raw;
+              needRaw = false;
+            }
+            if (needFiltered && typeof cand.filtered === 'number' && Number.isFinite(cand.filtered)) {
+              mergedFiltered = cand.filtered;
+              needFiltered = false;
+            }
+            if (needCombined && typeof cand.combined === 'number' && Number.isFinite(cand.combined)) {
+              mergedCombined = cand.combined;
+              needCombined = false;
+            }
+            if (needInterpolated && typeof cand.interpolated === 'number' && Number.isFinite(cand.interpolated)) {
+              mergedInterpolated = cand.interpolated;
+              needInterpolated = false;
+            }
+            if (remainingSensors.size > 0 && cand.allSamples) {
+              for (const s of Array.from(remainingSensors)) {
+                const sv = cand.allSamples[s];
+                if (typeof sv === 'number' && Number.isFinite(sv)) {
+                  if (!mergedSamples) mergedSamples = {};
+                  mergedSamples[s] = sv;
+                  remainingSensors.delete(s);
+                }
+              }
+            }
+            if (!needRaw && !needFiltered && !needCombined && !needInterpolated && remainingSensors.size === 0) {
+              break;
+            }
+          }
+          bucketRecord = {
+            ...r,
+            raw: mergedRaw,
+            filtered: mergedFiltered,
+            combined: mergedCombined,
+            interpolated: mergedInterpolated,
+            allSamples: mergedSamples
+          };
+        }
+      }
+
+      const timeMs = bucketRecord.timestamp.getTime();
       let trendlineVal = undefined;
       
       if (trend?.ssaTrend) {
-        trendlineVal = r.ssaTrendVal !== undefined ? r.ssaTrendVal : undefined;
+        trendlineVal = bucketRecord.ssaTrendVal !== undefined ? bucketRecord.ssaTrendVal : undefined;
       } else if (trend?.stlTrend) {
-        trendlineVal = r.stlTrendVal !== undefined ? r.stlTrendVal : undefined;
+        trendlineVal = bucketRecord.stlTrendVal !== undefined ? bucketRecord.stlTrendVal : undefined;
       } else if (trend) {
         trendlineVal = trend.slope * ((timeMs - t0) / 3600000) + trend.intercept;
       }
       
       sampled.push({
-        ...r,
+        ...bucketRecord,
         originalIndex: i,
         timeMs,
         trendline: trendlineVal
@@ -5445,7 +5512,52 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
     }
 
     return sampled;
-  }, [records, trend, zoomDomain]);
+  }, [records, trend, zoomDomain, availableSensors, combinationSettings?.enabled, interpolationSettings?.enabled]);
+
+  const renderLineDot = (color: string, showAllDots: boolean, opacity: number = 1) => (dotProps: any) => {
+    const { cx, cy, index, value, points } = dotProps;
+    if (
+      typeof value !== 'number' ||
+      !Number.isFinite(value) ||
+      typeof cx !== 'number' ||
+      !Number.isFinite(cx) ||
+      typeof cy !== 'number' ||
+      !Number.isFinite(cy)
+    ) {
+      return null;
+    }
+
+    const prevPoint = Array.isArray(points) && index > 0 ? points[index - 1] : null;
+    const nextPoint = Array.isArray(points) && index < points.length - 1 ? points[index + 1] : null;
+    const hasPrev =
+      prevPoint != null &&
+      typeof prevPoint.value === 'number' &&
+      Number.isFinite(prevPoint.value) &&
+      typeof prevPoint.y === 'number' &&
+      Number.isFinite(prevPoint.y);
+    const hasNext =
+      nextPoint != null &&
+      typeof nextPoint.value === 'number' &&
+      Number.isFinite(nextPoint.value) &&
+      typeof nextPoint.y === 'number' &&
+      Number.isFinite(nextPoint.y);
+    const isIsolated = !hasPrev && !hasNext;
+
+    if (!showAllDots && !isIsolated) {
+      return null;
+    }
+
+    return (
+      <circle
+        cx={cx}
+        cy={cy}
+        r={isIsolated ? 2.2 : 1.5}
+        fill={color}
+        fillOpacity={opacity}
+        stroke="none"
+      />
+    );
+  };
 
   const handleDragAction = () => {
     if (refAreaLeft === refAreaRight || refAreaRight === '') {
@@ -6903,7 +7015,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
                       dataKey={`allSamples.${sensor}`}
                       stroke={color}
                       strokeWidth={1.5}
-                      dot={displayData.length <= 720 ? { r: 1.5, strokeWidth: 0, fill: color } : false}
+                      dot={renderLineDot(color, displayData.length <= 720)}
                       activeDot={{ r: 3, fill: color }}
                       type="monotone"
                       name={sensor} 
@@ -6912,11 +7024,11 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
                     />
                   );
               })}
-              <Line hide={hiddenLines.predictedLevel} type="monotone" dataKey="predictedLevel" stroke="#0a0a0a" strokeWidth={1.5} dot={false} name="Predicted" isAnimationActive={false} connectNulls={false} />
+              <Line hide={hiddenLines.predictedLevel} type="monotone" dataKey="predictedLevel" stroke="#0a0a0a" strokeWidth={1.5} dot={renderLineDot('#0a0a0a', false)} name="Predicted" isAnimationActive={false} connectNulls={false} />
               <Line hide={hiddenLines.trendline} type="monotone" dataKey="trendline" stroke="#ef4444" strokeWidth={2} strokeDasharray="5 5" dot={false} name="Sea Level Trend" isAnimationActive={false} connectNulls={false} />
-              <Line hide={hiddenLines.interpolated} type="monotone" dataKey="interpolated" stroke="#800000" strokeWidth={2} dot={false} name="Interpolated" isAnimationActive={false} connectNulls={false} />
-              <Line hide={hiddenLines.combined} type="monotone" dataKey="combined" stroke="#F5BF03" strokeWidth={2} dot={false} name="Combined" isAnimationActive={false} connectNulls={false} />
-              <Line hide={hiddenLines.filtered} type="monotone" dataKey="filtered" stroke="#ec7017" strokeOpacity={0.80} strokeWidth={2.5} dot={false} name="Valid" isAnimationActive={false} />
+              <Line hide={hiddenLines.interpolated} type="monotone" dataKey="interpolated" stroke="#800000" strokeWidth={2} dot={renderLineDot('#800000', false)} name="Interpolated" isAnimationActive={false} connectNulls={false} />
+              <Line hide={hiddenLines.combined} type="monotone" dataKey="combined" stroke="#F5BF03" strokeWidth={2} dot={renderLineDot('#F5BF03', false)} name="Combined" isAnimationActive={false} connectNulls={false} />
+              <Line hide={hiddenLines.filtered} type="monotone" dataKey="filtered" stroke="#ec7017" strokeOpacity={0.80} strokeWidth={2.5} dot={renderLineDot('#ec7017', false, 0.8)} name="Valid" isAnimationActive={false} />
               
               <Brush 
                 {...{data: brushData} as any}
@@ -6994,7 +7106,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
                                                 name={lineName}
                                                 stroke={color}
                                                 strokeWidth={1.5}
-                                                dot={false}
+                                                dot={renderLineDot(color, false)}
                                                 isAnimationActive={false}
                                             />
                                         );
