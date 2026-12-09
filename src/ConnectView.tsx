@@ -135,7 +135,7 @@ export default function ConnectView({
   onStationMetaLoaded,
   onConnectionChange
 }: { 
-  onDataLoaded: (data: any[], selectedSensorName?: string) => void, 
+  onDataLoaded: (data: any[], selectedSensorName?: string, options?: { excludeGeneralOutlier?: boolean }) => void, 
   onStationMetaLoaded: (name: string, lat: string, lon: string, stationId?: string) => void,
   onConnectionChange?: (isConnected: boolean, creds: { host: string, port: string, user?: string, password?: string, database?: string }) => void
 }) {
@@ -162,6 +162,7 @@ export default function ConnectView({
   const [targetMinuteInput, setTargetMinuteInput] = useState<string>('0');
   const [availableWaterColumns, setAvailableWaterColumns] = useState<WaterColumnOption[]>(DEFAULT_WATER_COLUMNS_BY_TABLE.validdata);
   const [selectedDataColumns, setSelectedDataColumns] = useState<string[]>(DEFAULT_WATER_COLUMNS_BY_TABLE.validdata.map(c => c.col));
+  const [excludeGeneralOutlier, setExcludeGeneralOutlier] = useState<boolean>(false);
   const [isLoadingColumns, setIsLoadingColumns] = useState(false);
   const customIntervalInputRef = useRef<HTMLInputElement | null>(null);
   const [isCustomQuery, setIsCustomQuery] = useState(false);
@@ -227,7 +228,13 @@ export default function ConnectView({
   const selectPreviewCols = isAllWaterColumnsSelected || selectedDataColumns.length === 0
     ? '*'
     : `${selectedTable === 'validdata2' ? 'RecId, StationId, TimeStamp' : 'recID, StationID, TimeStamp'}, ${selectedDataColumns.join(', ')}`;
-  const dynamicValidDataQuery = `select ${selectPreviewCols} FROM ${selectedTable} WHERE recID BETWEEN '${currentStartRecId}' AND '${currentEndRecId}'${intervalSqlClause} ORDER BY recID ASC`;
+  const activeOutlierPreviewCols = (isAllWaterColumnsSelected || selectedDataColumns.length === 0)
+    ? availableWaterColumns.map(c => c.col)
+    : selectedDataColumns;
+  const outlierSqlClause = excludeGeneralOutlier && activeOutlierPreviewCols.length > 0
+    ? ` AND (${activeOutlierPreviewCols.map(c => `(${c} IS NOT NULL AND ${c} BETWEEN -200 AND 900)`).join(' OR ')})`
+    : '';
+  const dynamicValidDataQuery = `select ${selectPreviewCols} FROM ${selectedTable} WHERE recID BETWEEN '${currentStartRecId}' AND '${currentEndRecId}'${intervalSqlClause}${outlierSqlClause} ORDER BY recID ASC`;
   const currentValidDataQuery = isCustomQuery && customQueryText.trim() ? customQueryText.trim() : dynamicValidDataQuery;
 
   // Table Repair & Maintenance States
@@ -590,6 +597,7 @@ export default function ConnectView({
             station: stationQuery,
             startDate: formattedStart,
             endDate: formattedEnd,
+            excludeGeneralOutlier,
             ...(queryOverride ? { queryOverride } : {
               intervalMinutes: parsedIntervalMinutes ?? 60,
               targetMinute: parsedIntervalMinutes === 1 ? 0 : (parsedTargetMinute ?? 0),
@@ -758,7 +766,7 @@ export default function ConnectView({
         
         setFetchProgress(100);
         setFetchStage('Menampilkan grafik di Dashboard...');
-        onDataLoaded(mappedData, preferredSensor);
+        onDataLoaded(mappedData, preferredSensor, { excludeGeneralOutlier });
 
       } else {
         const errMsg = data.error || 'Gagal terhubung ke database.';
@@ -1579,6 +1587,43 @@ export default function ConnectView({
               )}
             </div>
 
+            {/* Exclude General Outlier Checklist Option */}
+            <div className="md:col-span-2 p-4 bg-slate-50/90 rounded-xl border border-slate-200">
+              <label className="flex items-start gap-3 cursor-pointer select-none group">
+                <input
+                  type="checkbox"
+                  checked={excludeGeneralOutlier}
+                  onChange={e => {
+                    setExcludeGeneralOutlier(e.target.checked);
+                    setIsCustomQuery(false);
+                    setError('');
+                  }}
+                  className="mt-0.5 w-4 h-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500 cursor-pointer shrink-0"
+                />
+                <div className="flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-bold text-slate-800 uppercase tracking-wider group-hover:text-sky-700 transition-colors">
+                      Exclude General Outlier
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                        excludeGeneralOutlier
+                          ? 'bg-sky-100 text-sky-700 border border-sky-200'
+                          : 'bg-slate-200/80 text-slate-600'
+                      }`}
+                    >
+                      {excludeGeneralOutlier ? 'Aktif' : 'Nonaktif (Default)'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                    {excludeGeneralOutlier
+                      ? 'Dicentang: nilai/baris outlier umum dan kode error ekstrem (NULL, 999, -999, 9999, -9999, atau di luar -200 s.d. 900) akan dikecualikan saat fetch dari database.'
+                      : 'Tidak dicentang: seluruh data yang tersedia di database akan di-fetch apa adanya sesuai query pengguna tanpa penyaringan general outlier.'}
+                  </p>
+                </div>
+              </label>
+            </div>
+
             {/* SQL Query Syntax Preview for validdata / validdata2 / data_vsat5 */}
             {(selectedTable === 'validdata' || selectedTable === 'validdata2' || selectedTable === 'data_vsat5') && (
               <div className="md:col-span-2 mt-1 p-4 bg-slate-900 rounded-xl border border-slate-800 text-slate-200 shadow-inner">
@@ -1596,6 +1641,9 @@ export default function ConnectView({
                     </span>
                     <span className="text-[10px] bg-slate-800 text-emerald-300 border border-slate-700 px-2 py-0.5 rounded font-mono font-normal">
                       {isAllWaterColumnsSelected ? 'Semua Data Tinggi Muka' : `${selectedDataColumns.length} Kolom Terpilih`}
+                    </span>
+                    <span className={`text-[10px] border px-2 py-0.5 rounded font-mono font-normal ${excludeGeneralOutlier ? 'bg-rose-950/70 text-rose-300 border-rose-800' : 'bg-slate-800 text-slate-300 border-slate-700'}`}>
+                      {excludeGeneralOutlier ? 'Exclude General Outlier' : 'Semua Data Query'}
                     </span>
                   </div>
                   <div className="flex items-center gap-2">

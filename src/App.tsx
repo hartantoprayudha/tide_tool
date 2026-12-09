@@ -913,6 +913,7 @@ export default function App() {
 
   // Analysis State
   const [harmonicDataSelection, setHarmonicDataSelection] = useState<string>('');
+  const [excludeGeneralOutlier, setExcludeGeneralOutlier] = useState<boolean>(true);
 
   const harmonicDataOptions = useMemo(() => {
      let opts: string[] = [];
@@ -1256,7 +1257,7 @@ export default function App() {
     return x;
   };
 
-  const runAnalysis = (rawRows: any[], sensorToUse?: string, vOffset: number = verticalOffset, tOffset: number = timeOffset, activeMods: PartialModifier[] = modifiers, useDeTiding: boolean = isDeTiding, combSettings: any = combinationSettings, interpSettings: any = interpolationSettings, forceFullAnalysis: boolean = isFullAnalysisRun, overrideFilterWindow?: number, method: 'ols' | 'fft' = harmonicMethod, usePembersihan: boolean = isPembersihanActive, useFilter: boolean = isFilterActive, hDataSelection: string = harmonicDataSelection, overrideSensors?: string[]) => {
+  const runAnalysis = (rawRows: any[], sensorToUse?: string, vOffset: number = verticalOffset, tOffset: number = timeOffset, activeMods: PartialModifier[] = modifiers, useDeTiding: boolean = isDeTiding, combSettings: any = combinationSettings, interpSettings: any = interpolationSettings, forceFullAnalysis: boolean = isFullAnalysisRun, overrideFilterWindow?: number, method: 'ols' | 'fft' = harmonicMethod, usePembersihan: boolean = isPembersihanActive, useFilter: boolean = isFilterActive, hDataSelection: string = harmonicDataSelection, overrideSensors?: string[], useGeneralOutlierFilter: boolean = excludeGeneralOutlier) => {
     if (!rawRows.length) return;
     if (isProcessing.current) return;
     const currentSensor = sensorToUse || selectedSensor;
@@ -1361,7 +1362,7 @@ export default function App() {
                   sValRaw = parseFloat(String(rawS).trim().replace(',', '.'));
               }
 
-              if (sValRaw === 999 || sValRaw === -999 || sValRaw < -200 || sValRaw > 900) sValRaw = NaN;
+              if (useGeneralOutlierFilter && (sValRaw === 999 || sValRaw === -999 || sValRaw === 9999 || sValRaw === -9999 || sValRaw < -200 || sValRaw > 900)) sValRaw = NaN;
               if (sensorIsCm[sIdx] && !isNaN(sValRaw)) sValRaw = sValRaw / 100;
 
               if (!isNaN(sValRaw)) {
@@ -1391,7 +1392,7 @@ export default function App() {
               valRaw = parseFloat(String(rawVal).trim().replace(',', '.'));
           }
 
-          if (valRaw === 999 || valRaw === -999 || valRaw < -200 || valRaw > 900) valRaw = NaN;
+          if (useGeneralOutlierFilter && (valRaw === 999 || valRaw === -999 || valRaw === 9999 || valRaw === -9999 || valRaw < -200 || valRaw > 900)) valRaw = NaN;
           if (isCurrentCm && !isNaN(valRaw)) valRaw = valRaw / 100;
           valRaw += vOffset;
 
@@ -1470,7 +1471,8 @@ export default function App() {
         // -----------------------------------------------------------------
 
         // Phase 1.5: Gross error removal (flat value > 60 mins check)
-        for (const s of sensorsList) {
+        if (useGeneralOutlierFilter) {
+          for (const s of sensorsList) {
              let flatCount = 1;
              let flatStartIndex = 0;
              let lastVal = s === currentSensor ? processed[0]?.raw : processed[0]?.allSamples?.[s];
@@ -1497,6 +1499,7 @@ export default function App() {
                        if (processed[j].allSamples) processed[j].allSamples[s] = NaN;
                   }
              }
+          }
         }
 
         const durationHoursCheck = ((processed[processed.length - 1]?.timestamp?.getTime() || 0) - (processed[0]?.timestamp?.getTime() || 0)) / 3600000;
@@ -2800,8 +2803,9 @@ export default function App() {
         setSensorFilterActive({});
         setDashboardViewState(createDefaultDashboardViewState());
         setPredictionViewState(createDefaultPredictionViewState());
+        setExcludeGeneralOutlier(true);
 
-        runAnalysis(mergedData, initialSensor, verticalOffset, timeOffset, [], isDeTiding, combinationSettings, interpolationSettings, false, initialFilterWindow, harmonicMethod, false, false, harmonicDataSelection, detectedSensors);
+        runAnalysis(mergedData, initialSensor, verticalOffset, timeOffset, [], isDeTiding, combinationSettings, interpolationSettings, false, initialFilterWindow, harmonicMethod, false, false, harmonicDataSelection, detectedSensors, true);
         setActiveTab('dashboard');
         setShowMetadataModal(true);
       } catch (err) {
@@ -3793,11 +3797,13 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
             {activeTab === 'utilities' && <UtilitiesView />}
             {activeTab === 'connect' && (
                 <ConnectView 
-                  onDataLoaded={(data, selectedSensorName) => {
+                  onDataLoaded={(data, selectedSensorName, options) => {
                       const columns = Object.keys(data[0]).filter(k => k !== 'Timestamp' && k !== 'RecId');
                       const initialSensor = (selectedSensorName && columns.includes(selectedSensorName))
                         ? selectedSensorName
                         : (columns[0] || "");
+                      const shouldExcludeGeneralOutliers = options?.excludeGeneralOutlier ?? false;
+                      setExcludeGeneralOutlier(shouldExcludeGeneralOutliers);
                       setRawData(data);
                       setAvailableSensors(columns);
                       if (initialSensor) {
@@ -3824,7 +3830,7 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                       setDashboardViewState(createDefaultDashboardViewState());
                       setPredictionViewState(createDefaultPredictionViewState());
 
-                      runAnalysis(data, initialSensor, verticalOffset, timeOffset, [], isDeTiding, combinationSettings, interpolationSettings, false, initialFilterWindow, harmonicMethod, false, false, harmonicDataSelection, columns);
+                      runAnalysis(data, initialSensor, verticalOffset, timeOffset, [], isDeTiding, combinationSettings, interpolationSettings, false, initialFilterWindow, harmonicMethod, false, false, harmonicDataSelection, columns, shouldExcludeGeneralOutliers);
                       setActiveTab('dashboard');
                   }} 
                   onStationMetaLoaded={(name, lat, lon, stId) => {

@@ -244,9 +244,63 @@ function deduplicateRowsByMinute(rows: any[]): any[] {
   return result;
 }
 
+const NON_WATER_LEVEL_QUERY_COLS = new Set([
+  'recid', 'stationid', 'timestamp',
+  'createdata', 'createby', 'last_update', 'updateby',
+  'prediction', 'source', 'operator', 'remark'
+]);
+
+const GENERAL_OUTLIER_MIN = -200;
+const GENERAL_OUTLIER_MAX = 900;
+
+function isGeneralOutlierValue(val: unknown): boolean {
+  if (val === null || val === undefined || val === '') return true;
+  const num = typeof val === 'number'
+    ? val
+    : parseFloat(String(val).trim().replace(',', '.'));
+  if (!Number.isFinite(num)) return true;
+  return num === 999 || num === -999 || num === 9999 || num === -9999 || num < GENERAL_OUTLIER_MIN || num > GENERAL_OUTLIER_MAX;
+}
+
+function isWaterLevelColumnMeta(row: any): boolean {
+  const fieldName = String(row?.Field || '').trim();
+  if (!fieldName) return false;
+  const lower = fieldName.toLowerCase();
+  if (NON_WATER_LEVEL_QUERY_COLS.has(lower) || lower.startsWith('ercd')) return false;
+  const fieldType = String(row?.Type || '').toLowerCase();
+  const isStandardWaterCol = /^(sensor\d+|combination|intp|interpolation)$/i.test(fieldName);
+  const isNumericCol = !fieldType || fieldType.includes('double') || fieldType.includes('float') || fieldType.includes('decimal') || fieldType.includes('real') || fieldType.includes('numeric') || fieldType.includes('int');
+  return isStandardWaterCol || isNumericCol;
+}
+
+function sanitizeRowsForGeneralOutliers(rows: any[], waterCols: string[]): any[] {
+  if (!Array.isArray(rows) || rows.length === 0 || waterCols.length === 0) return rows;
+  const cleaned: any[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row || typeof row !== 'object') continue;
+    let hasAnyValidVal = false;
+    const nextRow: any = { ...row };
+    for (let c = 0; c < waterCols.length; c++) {
+      const col = waterCols[c];
+      if (!(col in nextRow)) continue;
+      if (isGeneralOutlierValue(nextRow[col])) {
+        nextRow[col] = null;
+      } else {
+        hasAnyValidVal = true;
+      }
+    }
+    if (hasAnyValidVal) {
+      cleaned.push(nextRow);
+    }
+  }
+  return cleaned;
+}
+
   // API POST route to fetch data from dynamic connection with auto-repair support
   app.post("/api/db/connect", async (req, res) => {
-    const { table, station, startDate, endDate, queryOverride, intervalMinutes, targetMinute, selectedColumns } = req.body;
+    const { table, station, startDate, endDate, queryOverride, intervalMinutes, targetMinute, selectedColumns, excludeGeneralOutlier } = req.body;
+    const shouldExcludeGeneralOutliers = excludeGeneralOutlier === true;
     const cfg = resolveDbConfig(req.body);
     const configError = validateDbConfig(cfg);
     if (configError) {
@@ -375,58 +429,92 @@ function deduplicateRowsByMinute(rows: any[]): any[] {
 
       const executeMainQuery = async () => {
         let effectiveQuery = query;
-        if (!hasCustomOverride && isMainTimeSeriesTable && requestedWaterCols && requestedWaterCols.length > 0) {
+        let effectiveParams = [...params];
+        let activeWaterCols: string[] = [];
+
+        if (!hasCustomOverride && isMainTimeSeriesTable && ((requestedWaterCols && requestedWaterCols.length > 0) || shouldExcludeGeneralOutliers)) {
           const [descRows]: any = await connection!.query(`DESCRIBE \`${safeTable}\``);
-          const actualCols: string[] = Array.isArray(descRows)
-            ? descRows.map((r: any) => String(r.Field || '')).filter(Boolean)
-            : [];
+          const descList = Array.isArray(descRows) ? descRows : [];
+          const actualCols: string[] = descList.map((r: any) => String(r.Field || '')).filter(Boolean);
           const lowerToActual = new Map<string, string>();
           for (const actualCol of actualCols) {
             lowerToActual.set(actualCol.toLowerCase(), actualCol);
           }
 
-          const resolvedSelectCols: string[] = [];
-          const pushIfActualExists = (candidateLower: string) => {
-            const matched = lowerToActual.get(candidateLower);
-            if (matched && !resolvedSelectCols.includes(matched)) {
-              resolvedSelectCols.push(matched);
-            }
-          };
-
-          // Sertakan kolom kunci, stasiun, dan waktu agar pemetaan seri waktu tetap utuh
-          pushIfActualExists('recid');
-          pushIfActualExists('stationid');
-          pushIfActualExists('timestamp');
-
-          let matchedWaterColCount = 0;
-          for (const reqCol of requestedWaterCols) {
-            const reqLower = reqCol.toLowerCase();
-            let matched = lowerToActual.get(reqLower);
-            if (!matched && reqLower === 'intp') {
-              matched = lowerToActual.get('interpolation');
-            } else if (!matched && reqLower === 'interpolation') {
-              matched = lowerToActual.get('intp');
-            }
-            if (matched) {
-              matchedWaterColCount++;
-              if (!resolvedSelectCols.includes(matched)) {
+          if (requestedWaterCols && requestedWaterCols.length > 0) {
+            const resolvedSelectCols: string[] = [];
+            const pushIfActualExists = (candidateLower: string) => {
+              const matched = lowerToActual.get(candidateLower);
+              if (matched && !resolvedSelectCols.includes(matched)) {
                 resolvedSelectCols.push(matched);
               }
+            };
+
+            // Sertakan kolom kunci, stasiun, dan waktu agar pemetaan seri waktu tetap utuh
+            pushIfActualExists('recid');
+            pushIfActualExists('stationid');
+            pushIfActualExists('timestamp');
+
+            for (const reqCol of requestedWaterCols) {
+              const reqLower = reqCol.toLowerCase();
+              let matched = lowerToActual.get(reqLower);
+              if (!matched && reqLower === 'intp') {
+                matched = lowerToActual.get('interpolation');
+              } else if (!matched && reqLower === 'interpolation') {
+                matched = lowerToActual.get('intp');
+              }
+              if (matched) {
+                if (!activeWaterCols.includes(matched)) {
+                  activeWaterCols.push(matched);
+                }
+                if (!resolvedSelectCols.includes(matched)) {
+                  resolvedSelectCols.push(matched);
+                }
+              }
             }
+
+            if (activeWaterCols.length === 0) {
+              const err: any = new Error(`Kolom data yang dipilih (${requestedWaterCols.join(', ')}) tidak ditemukan pada tabel '${safeTable}'.`);
+              err.isColumnValidationError = true;
+              throw err;
+            }
+
+            const selectColsSql = resolvedSelectCols.map(c => `\`${c}\``).join(', ');
+            effectiveQuery = `SELECT ${selectColsSql} FROM \`${safeTable}\` WHERE recID BETWEEN ? AND ?${intervalClause} ORDER BY recID ASC`;
+          } else {
+            activeWaterCols = descList
+              .filter(isWaterLevelColumnMeta)
+              .map((r: any) => String(r.Field).trim())
+              .filter(Boolean);
           }
 
-          if (matchedWaterColCount === 0) {
-            const err: any = new Error(`Kolom data yang dipilih (${requestedWaterCols.join(', ')}) tidak ditemukan pada tabel '${safeTable}'.`);
-            err.isColumnValidationError = true;
-            throw err;
+          if (shouldExcludeGeneralOutliers && activeWaterCols.length > 0) {
+            const outlierSqlParts = activeWaterCols.map(col => {
+              effectiveParams.push(GENERAL_OUTLIER_MIN, GENERAL_OUTLIER_MAX);
+              return `(\`${col}\` IS NOT NULL AND \`${col}\` BETWEEN ? AND ?)`;
+            });
+            const outlierWhereClause = ` AND (${outlierSqlParts.join(' OR ')})`;
+            effectiveQuery = effectiveQuery.replace(
+              /\s+ORDER BY recID ASC$/i,
+              `${outlierWhereClause} ORDER BY recID ASC`
+            );
           }
-
-          const selectColsSql = resolvedSelectCols.map(c => `\`${c}\``).join(', ');
-          effectiveQuery = `SELECT ${selectColsSql} FROM \`${safeTable}\` WHERE recID BETWEEN ? AND ?${intervalClause} ORDER BY recID ASC`;
         }
 
-        const [rawRows]: any = await connection!.query(effectiveQuery, params);
-        return !hasCustomOverride && isMainTimeSeriesTable ? deduplicateRowsByMinute(rawRows) : rawRows;
+        const [rawRows]: any = await connection!.query(effectiveQuery, effectiveParams);
+        let processedRows = !hasCustomOverride && isMainTimeSeriesTable ? deduplicateRowsByMinute(rawRows) : rawRows;
+
+        if (shouldExcludeGeneralOutliers && Array.isArray(processedRows) && processedRows.length > 0) {
+          const colsToSanitize = activeWaterCols.length > 0
+            ? activeWaterCols
+            : Object.keys(processedRows[0]).filter(k => {
+                const kl = k.toLowerCase();
+                return !NON_WATER_LEVEL_QUERY_COLS.has(kl) && !kl.startsWith('ercd');
+              });
+          processedRows = sanitizeRowsForGeneralOutliers(processedRows, colsToSanitize);
+        }
+
+        return processedRows;
       };
 
       console.log(`[DB Connect] Menjalankan query (${safeTable})`);
