@@ -93,6 +93,90 @@ interface MarqueeSelectionBox {
   plotHeight: number;
 }
 
+interface ZoomHistoryEntry {
+  x: { start: number; end: number } | null;
+  y: { min: number; max: number } | null;
+  vZoom: number;
+}
+
+interface DashboardViewState {
+  isControlsOpen: boolean;
+  hiddenLines: Record<string, boolean>;
+  vZoom: number;
+  scaleFactor: number;
+  scaleReference: string;
+  scaleTarget: string;
+  offsetReference: string;
+  offsetTarget: string;
+  localOffset: number;
+  localTimeOffset: number;
+  zoomDomain: { start: number; end: number } | null;
+  yZoomDomain: { min: number; max: number } | null;
+  zoomHistory: ZoomHistoryEntry[];
+  dragAction: 'zoom' | 'delete' | 'pan';
+  showDifferences: boolean;
+  selectDateStart: string;
+  selectDateEnd: string;
+  dbTargetTable: 'validdata2' | 'validdata';
+  dbExportSelections: Record<string, boolean>;
+  dbStationId: string;
+  dbOperator: string;
+  dbSource: string;
+  dbRemark: string;
+  dbSqlMode: 'INSERT' | 'REPLACE' | 'INSERT_IGNORE';
+  dbExportStart: string;
+  dbExportEnd: string;
+}
+
+const createDefaultDashboardViewState = (): DashboardViewState => ({
+  isControlsOpen: true,
+  hiddenLines: {
+    combined: true,
+    interpolated: true,
+    predictedLevel: false
+  },
+  vZoom: 1,
+  scaleFactor: 1.0,
+  scaleReference: '',
+  scaleTarget: '',
+  offsetReference: '',
+  offsetTarget: '',
+  localOffset: 0,
+  localTimeOffset: 0,
+  zoomDomain: null,
+  yZoomDomain: null,
+  zoomHistory: [],
+  dragAction: 'zoom',
+  showDifferences: false,
+  selectDateStart: '',
+  selectDateEnd: '',
+  dbTargetTable: 'validdata2',
+  dbExportSelections: {},
+  dbStationId: '',
+  dbOperator: 'BIG',
+  dbSource: 'TideTool',
+  dbRemark: '',
+  dbSqlMode: 'INSERT',
+  dbExportStart: '',
+  dbExportEnd: ''
+});
+
+interface PredictionViewState {
+  zoomDomain: { start: number; end: number } | null;
+  yZoomDomain: { min: number; max: number } | null;
+  zoomHistory: ZoomHistoryEntry[];
+  dragAction: 'zoom' | 'pan';
+  vZoom: number;
+}
+
+const createDefaultPredictionViewState = (): PredictionViewState => ({
+  zoomDomain: null,
+  yZoomDomain: null,
+  zoomHistory: [],
+  dragAction: 'zoom',
+  vZoom: 1
+});
+
 const getChartPlotBounds = (container: HTMLElement | null) => {
   if (!container) return null;
   const containerRect = container.getBoundingClientRect();
@@ -916,6 +1000,8 @@ export default function App() {
   const [autoDiagnostics, setAutoDiagnostics] = useState<{ rayleighPassed: number, totalTested: number, snrPassed: number } | null>(null);
   const [chartTitle, setChartTitle] = useState("");
   const [sessionDbCreds, setSessionDbCreds] = useState<any>(null);
+  const [dashboardViewState, setDashboardViewState] = useState<DashboardViewState>(createDefaultDashboardViewState);
+  const [predictionViewState, setPredictionViewState] = useState<PredictionViewState>(createDefaultPredictionViewState);
 
   const handleSelectStation = (station: { id: string; StationID?: string; name: string; lat: number | string; lon: number | string }) => {
     const resolvedId = String(station.StationID || station.id || "").trim();
@@ -2712,6 +2798,8 @@ export default function App() {
         setFilterWindow(initialFilterWindow);
         setSensorPembersihanActive({});
         setSensorFilterActive({});
+        setDashboardViewState(createDefaultDashboardViewState());
+        setPredictionViewState(createDefaultPredictionViewState());
 
         runAnalysis(mergedData, initialSensor, verticalOffset, timeOffset, [], isDeTiding, combinationSettings, interpolationSettings, false, initialFilterWindow, harmonicMethod, false, false, harmonicDataSelection, detectedSensors);
         setActiveTab('dashboard');
@@ -2806,6 +2894,13 @@ export default function App() {
 
             setLoadingProgress(100);
             setPredictions(predData);
+            setPredictionViewState(prev => ({
+              ...prev,
+              zoomDomain: null,
+              yZoomDomain: null,
+              zoomHistory: [],
+              vZoom: 1
+            }));
         } catch (err) {
             console.error("Prediction failed:", err instanceof Error ? err.message : String(err));
         } finally {
@@ -3726,6 +3821,8 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                           }
                       }
                       setFilterWindow(initialFilterWindow);
+                      setDashboardViewState(createDefaultDashboardViewState());
+                      setPredictionViewState(createDefaultPredictionViewState());
 
                       runAnalysis(data, initialSensor, verticalOffset, timeOffset, [], isDeTiding, combinationSettings, interpolationSettings, false, initialFilterWindow, harmonicMethod, false, false, harmonicDataSelection, columns);
                       setActiveTab('dashboard');
@@ -3792,6 +3889,8 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                     interpolationSettings={interpolationSettings}
                     setInterpolationSettings={setInterpolationSettings}
                     runInterpolation={runInterpolation}
+                    viewState={dashboardViewState}
+                    setViewState={setDashboardViewState}
                     onReset={() => {
                         setVerticalOffset(0);
                         setTimeOffset(0);
@@ -3921,6 +4020,8 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                     isLoading={isLoading}
                     title={chartTitle}
                     hasInsufficientData={!!dataLengthWarning}
+                    viewState={predictionViewState}
+                    setViewState={setPredictionViewState}
                 />
             )}
             
@@ -4391,16 +4492,74 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
 
 // --- SUB-VIEWS ---
 
-function DashboardView({ records, z0, trend, datums, title, stationId, sessionDbCreds, availableSensors, selectedSensor, onSelectSensor, onNavigateToValidate, onNavigateToConnect, rawData, validCache, runAnalysis, setRecords, visibleSensors, setVisibleSensors, modifiers, setModifiers, verticalOffset, setVerticalOffset, timeOffset, setTimeOffset, onReset, isDeTiding, setIsDeTiding, combinationSettings, setCombinationSettings, setShowCombinationModal, interpolationSettings, setInterpolationSettings, runInterpolation }: any) {
-  const [isControlsOpen, setIsControlsOpen] = useState(true);
+function DashboardView({ records, z0, trend, datums, title, stationId, sessionDbCreds, availableSensors, selectedSensor, onSelectSensor, onNavigateToValidate, onNavigateToConnect, rawData, validCache, runAnalysis, setRecords, visibleSensors, setVisibleSensors, modifiers, setModifiers, verticalOffset, setVerticalOffset, timeOffset, setTimeOffset, onReset, isDeTiding, setIsDeTiding, combinationSettings, setCombinationSettings, setShowCombinationModal, interpolationSettings, setInterpolationSettings, runInterpolation, viewState, setViewState }: any) {
+  const {
+    isControlsOpen,
+    hiddenLines,
+    vZoom,
+    scaleFactor,
+    scaleReference,
+    scaleTarget,
+    offsetReference,
+    offsetTarget,
+    localOffset,
+    localTimeOffset,
+    zoomDomain,
+    yZoomDomain,
+    zoomHistory,
+    dragAction,
+    showDifferences,
+    selectDateStart,
+    selectDateEnd,
+    dbTargetTable,
+    dbExportSelections,
+    dbStationId,
+    dbOperator,
+    dbSource,
+    dbRemark,
+    dbSqlMode,
+    dbExportStart,
+    dbExportEnd
+  } = viewState as DashboardViewState;
+
+  const setField = <K extends keyof DashboardViewState>(key: K) => (
+    updater: DashboardViewState[K] | ((prev: DashboardViewState[K]) => DashboardViewState[K])
+  ) => {
+    setViewState((prev: DashboardViewState) => ({
+      ...prev,
+      [key]: typeof updater === 'function' ? (updater as (p: DashboardViewState[K]) => DashboardViewState[K])(prev[key]) : updater
+    }));
+  };
+
+  const setIsControlsOpen = setField('isControlsOpen');
+  const setHiddenLines = setField('hiddenLines');
+  const setVZoom = setField('vZoom');
+  const setScaleFactor = setField('scaleFactor');
+  const setScaleReference = setField('scaleReference');
+  const setScaleTarget = setField('scaleTarget');
+  const setOffsetReference = setField('offsetReference');
+  const setOffsetTarget = setField('offsetTarget');
+  const setLocalOffset = setField('localOffset');
+  const setLocalTimeOffset = setField('localTimeOffset');
+  const setZoomDomain = setField('zoomDomain');
+  const setYZoomDomain = setField('yZoomDomain');
+  const setZoomHistory = setField('zoomHistory');
+  const setDragAction = setField('dragAction');
+  const setShowDifferences = setField('showDifferences');
+  const setSelectDateStart = setField('selectDateStart');
+  const setSelectDateEnd = setField('selectDateEnd');
+  const setDbTargetTable = setField('dbTargetTable');
+  const setDbExportSelections = setField('dbExportSelections');
+  const setDbStationId = setField('dbStationId');
+  const setDbOperator = setField('dbOperator');
+  const setDbSource = setField('dbSource');
+  const setDbRemark = setField('dbRemark');
+  const setDbSqlMode = setField('dbSqlMode');
+  const setDbExportStart = setField('dbExportStart');
+  const setDbExportEnd = setField('dbExportEnd');
+
   const [isExporting, setIsExporting] = useState(false);
   const chartRef = useRef<HTMLDivElement>(null);
-  const [hiddenLines, setHiddenLines] = useState<Record<string, boolean>>({
-    combined: true,
-    interpolated: true,
-    predictedLevel: false
-  });
-  const [vZoom, setVZoom] = useState(1);
   const [contextMenu, setContextMenu] = useState<{ x: number, y: number } | null>(null);
   const chartScrollRef = useRef<HTMLDivElement>(null);
 
@@ -4485,21 +4644,9 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
     }
   };
   
-  // Correction States
-  const [scaleFactor, setScaleFactor] = useState<number>(1.0);
-  const [scaleReference, setScaleReference] = useState<string>('');
-  const [scaleTarget, setScaleTarget] = useState<string>('');
-  const [offsetReference, setOffsetReference] = useState<string>('');
-  const [offsetTarget, setOffsetTarget] = useState<string>('');
-  const [localOffset, setLocalOffset] = useState<number>(0);
-  const [localTimeOffset, setLocalTimeOffset] = useState<number>(0);
-  
-  // Zoom States
+  // Zoom / Ephemeral Interaction States
   const [refAreaLeft, setRefAreaLeft] = useState<string>('');
   const [refAreaRight, setRefAreaRight] = useState<string>('');
-  const [zoomDomain, setZoomDomain] = useState<{start: number, end: number} | null>(null);
-  const [yZoomDomain, setYZoomDomain] = useState<{min: number, max: number} | null>(null);
-  const [zoomHistory, setZoomHistory] = useState<Array<{ x: {start: number, end: number} | null, y: {min: number, max: number} | null, vZoom: number }>>([]);
   const [marqueeBox, setMarqueeBox] = useState<MarqueeSelectionBox | null>(null);
   const marqueeBoxRef = useRef<MarqueeSelectionBox | null>(null);
   const [isPanningChart, setIsPanningChart] = useState(false);
@@ -4522,12 +4669,9 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
     yZoomDomain: { min: number; max: number } | null;
     vZoom: number;
   }>({ xMin: 0, xMax: 0, yMin: 0, yMax: 1, hasY: false, zoomDomain: null, yZoomDomain: null, vZoom: 1 });
-  const [dragAction, setDragAction] = useState<'zoom' | 'delete' | 'pan'>('zoom');
-  const [showDifferences, setShowDifferences] = useState<boolean>(false);
 
-  // Database Export to validdata / validdata2 State
+  // Database Export to validdata / validdata2 Transient Modal States
   const [showDbExportModal, setShowDbExportModal] = useState(false);
-  const [dbTargetTable, setDbTargetTable] = useState<'validdata2' | 'validdata'>('validdata2');
   const [liveTableSchema, setLiveTableSchema] = useState<{
     table: string;
     exists: boolean;
@@ -4535,14 +4679,6 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
   } | null>(null);
   const [isLoadingSchema, setIsLoadingSchema] = useState(false);
   const [isUpdatingNullableCol, setIsUpdatingNullableCol] = useState(false);
-  const [dbExportSelections, setDbExportSelections] = useState<Record<string, boolean>>({});
-  const [dbStationId, setDbStationId] = useState<string>('');
-  const [dbOperator, setDbOperator] = useState<string>('BIG');
-  const [dbSource, setDbSource] = useState<string>('TideTool');
-  const [dbRemark, setDbRemark] = useState<string>('');
-  const [dbSqlMode, setDbSqlMode] = useState<'INSERT' | 'REPLACE' | 'INSERT_IGNORE'>('INSERT');
-  const [dbExportStart, setDbExportStart] = useState<string>('');
-  const [dbExportEnd, setDbExportEnd] = useState<string>('');
   const [dbValidationMsg, setDbValidationMsg] = useState<string>('');
   const [dbExportCopied, setDbExportCopied] = useState(false);
 
@@ -5341,21 +5477,29 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
   };
 
   const stepBackZoom = () => {
-    setZoomHistory(prev => {
-      if (!prev.length) return prev;
-      const last = prev[prev.length - 1];
-      setZoomDomain(last.x);
-      setYZoomDomain(last.y);
-      setVZoom(last.vZoom);
-      return prev.slice(0, -1);
+    setViewState((prev: DashboardViewState) => {
+      if (!prev.zoomHistory.length) return prev;
+      const last = prev.zoomHistory[prev.zoomHistory.length - 1];
+      return {
+        ...prev,
+        zoomDomain: last.x,
+        yZoomDomain: last.y,
+        vZoom: last.vZoom,
+        zoomHistory: prev.zoomHistory.slice(0, -1)
+      };
     });
   };
 
   const zoomOut = () => {
-    setZoomDomain(null);
-    setYZoomDomain(null);
-    setVZoom(1);
-    setZoomHistory([]);
+    setViewState((prev: DashboardViewState) => ({
+      ...prev,
+      zoomDomain: null,
+      yZoomDomain: null,
+      vZoom: 1,
+      zoomHistory: [],
+      selectDateStart: '',
+      selectDateEnd: ''
+    }));
   };
 
   const applyPartialOffset = () => {
@@ -5656,29 +5800,38 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
       const willZoomY = dy >= 8 && bounds.hasY && bounds.yMax > bounds.yMin;
       if (!willZoomX && !willZoomY) return;
 
-      setZoomHistory(prev => [...prev.slice(-19), {
-        x: bounds.zoomDomain,
-        y: bounds.yZoomDomain,
-        vZoom: bounds.vZoom
-      }]);
-
+      let nextZoomDomain = bounds.zoomDomain;
       if (willZoomX) {
         const xSpan = bounds.xMax - bounds.xMin;
         const newStart = Math.round(bounds.xMin + fx1 * xSpan);
         const newEnd = Math.round(bounds.xMin + fx2 * xSpan);
         if (newEnd - newStart >= 1000) {
-          setZoomDomain({ start: newStart, end: newEnd });
+          nextZoomDomain = { start: newStart, end: newEnd };
         }
       }
+      let nextYZoomDomain = bounds.yZoomDomain;
+      let nextVZoom = bounds.vZoom;
       if (willZoomY) {
         const ySpan = bounds.yMax - bounds.yMin;
         const newYMax = bounds.yMax - fy1 * ySpan;
         const newYMin = bounds.yMax - fy2 * ySpan;
         if (newYMax - newYMin >= 0.001) {
-          setYZoomDomain({ min: newYMin, max: newYMax });
-          setVZoom(1);
+          nextYZoomDomain = { min: newYMin, max: newYMax };
+          nextVZoom = 1;
         }
       }
+
+      setViewState((prev: DashboardViewState) => ({
+        ...prev,
+        zoomHistory: [...prev.zoomHistory.slice(-19), {
+          x: bounds.zoomDomain,
+          y: bounds.yZoomDomain,
+          vZoom: bounds.vZoom
+        }],
+        zoomDomain: nextZoomDomain,
+        yZoomDomain: nextYZoomDomain,
+        vZoom: nextVZoom
+      }));
     };
 
     window.addEventListener('mousemove', handleWindowMouseMove);
@@ -5698,18 +5851,24 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
       const deltaPxY = e.clientY - anchor.startClientY;
       const xSpan = anchor.origX.end - anchor.origX.start;
       const dxMs = -(deltaPxX / anchor.plotWidth) * xSpan;
-      setZoomDomain({
+      const nextX = {
         start: Math.round(anchor.origX.start + dxMs),
         end: Math.round(anchor.origX.end + dxMs)
-      });
+      };
       if (anchor.origY && anchor.wasYZoomed) {
         const ySpan = anchor.origY.max - anchor.origY.min;
         const dyVal = (deltaPxY / anchor.plotHeight) * ySpan;
-        setYZoomDomain({
-          min: anchor.origY.min + dyVal,
-          max: anchor.origY.max + dyVal
-        });
-        setVZoom(1);
+        setViewState((prev: DashboardViewState) => ({
+          ...prev,
+          zoomDomain: nextX,
+          yZoomDomain: {
+            min: anchor.origY!.min + dyVal,
+            max: anchor.origY!.max + dyVal
+          },
+          vZoom: 1
+        }));
+      } else {
+        setZoomDomain(nextX);
       }
     };
     const handlePanUp = () => {
@@ -6127,10 +6286,13 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
              <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest px-1">Select By Date :</span>
              <input 
                 type="datetime-local" 
+                value={selectDateStart}
                 className="text-xs font-bold text-slate-700 bg-slate-50 border border-slate-200 rounded px-2 py-1 outline-none"
                 onChange={(e) => {
-                   if (e.target.value) {
-                       const start = new Date(e.target.value + 'Z').getTime();
+                   const val = e.target.value;
+                   setSelectDateStart(val);
+                   if (val) {
+                       const start = new Date(val + 'Z').getTime();
                        setZoomDomain(prev => prev ? { ...prev, start } : { start, end: records[records.length-1]?.timestamp.getTime() || start });
                    }
                 }}
@@ -6138,10 +6300,13 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
              <span className="text-slate-400 text-xs font-bold">-</span>
              <input 
                 type="datetime-local" 
+                value={selectDateEnd}
                 className="text-xs font-bold text-slate-700 bg-slate-50 border border-slate-200 rounded px-2 py-1 outline-none"
                 onChange={(e) => {
-                   if (e.target.value) {
-                       const end = new Date(e.target.value + 'Z').getTime();
+                   const val = e.target.value;
+                   setSelectDateEnd(val);
+                   if (val) {
+                       const end = new Date(val + 'Z').getTime();
                        setZoomDomain(prev => prev ? { ...prev, end } : { start: records[0]?.timestamp.getTime() || end, end });
                    }
                 }}
@@ -8295,11 +8460,24 @@ const PredictionTooltip = ({ active, payload }: any) => {
   return null;
 };
 
-function PredictionView({ predictions, startDate, endDate, setStartDate, setEndDate, predInterval, setPredInterval, onGenerate, onExport, isLoading, title, hasInsufficientData, useTrendInPrediction, setUseTrendInPrediction }: any) {
-  const [zoomDomain, setZoomDomain] = useState<{start: number, end: number} | null>(null);
-  const [yZoomDomain, setYZoomDomain] = useState<{min: number, max: number} | null>(null);
-  const [zoomHistory, setZoomHistory] = useState<Array<{ x: {start: number, end: number} | null, y: {min: number, max: number} | null, vZoom: number }>>([]);
-  const [dragAction, setDragAction] = useState<'zoom' | 'pan'>('zoom');
+function PredictionView({ predictions, startDate, endDate, setStartDate, setEndDate, predInterval, setPredInterval, onGenerate, onExport, isLoading, title, hasInsufficientData, useTrendInPrediction, setUseTrendInPrediction, viewState, setViewState }: any) {
+  const { zoomDomain, yZoomDomain, zoomHistory, dragAction, vZoom } = viewState as PredictionViewState;
+
+  const setPredField = <K extends keyof PredictionViewState>(key: K) => (
+    updater: PredictionViewState[K] | ((prev: PredictionViewState[K]) => PredictionViewState[K])
+  ) => {
+    setViewState((prev: PredictionViewState) => ({
+      ...prev,
+      [key]: typeof updater === 'function' ? (updater as (p: PredictionViewState[K]) => PredictionViewState[K])(prev[key]) : updater
+    }));
+  };
+
+  const setZoomDomain = setPredField('zoomDomain');
+  const setYZoomDomain = setPredField('yZoomDomain');
+  const setZoomHistory = setPredField('zoomHistory');
+  const setDragAction = setPredField('dragAction');
+  const setVZoom = setPredField('vZoom');
+
   const [marqueeBox, setMarqueeBox] = useState<MarqueeSelectionBox | null>(null);
   const marqueeBoxRef = useRef<MarqueeSelectionBox | null>(null);
   const [isPanningChart, setIsPanningChart] = useState(false);
@@ -8322,7 +8500,6 @@ function PredictionView({ predictions, startDate, endDate, setStartDate, setEndD
     yZoomDomain: { min: number; max: number } | null;
     vZoom: number;
   }>({ xMin: 0, xMax: 0, yMin: 0, yMax: 1, hasY: false, zoomDomain: null, yZoomDomain: null, vZoom: 1 });
-  const [vZoom, setVZoom] = useState(1);
   const chartScrollRef = useRef<HTMLDivElement>(null);
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const [contextMenu, setContextMenu] = useState<{ x: number, y: number } | null>(null);
@@ -8543,29 +8720,38 @@ function PredictionView({ predictions, startDate, endDate, setStartDate, setEndD
       const willZoomY = dy >= 8 && bounds.hasY && bounds.yMax > bounds.yMin;
       if (!willZoomX && !willZoomY) return;
 
-      setZoomHistory(prev => [...prev.slice(-19), {
-        x: bounds.zoomDomain,
-        y: bounds.yZoomDomain,
-        vZoom: bounds.vZoom
-      }]);
-
+      let nextZoomDomain = bounds.zoomDomain;
       if (willZoomX) {
         const xSpan = bounds.xMax - bounds.xMin;
         const newStart = Math.round(bounds.xMin + fx1 * xSpan);
         const newEnd = Math.round(bounds.xMin + fx2 * xSpan);
         if (newEnd - newStart >= 1000) {
-          setZoomDomain({ start: newStart, end: newEnd });
+          nextZoomDomain = { start: newStart, end: newEnd };
         }
       }
+      let nextYZoomDomain = bounds.yZoomDomain;
+      let nextVZoom = bounds.vZoom;
       if (willZoomY) {
         const ySpan = bounds.yMax - bounds.yMin;
         const newYMax = bounds.yMax - fy1 * ySpan;
         const newYMin = bounds.yMax - fy2 * ySpan;
         if (newYMax - newYMin >= 0.001) {
-          setYZoomDomain({ min: newYMin, max: newYMax });
-          setVZoom(1);
+          nextYZoomDomain = { min: newYMin, max: newYMax };
+          nextVZoom = 1;
         }
       }
+
+      setViewState((prev: PredictionViewState) => ({
+        ...prev,
+        zoomHistory: [...prev.zoomHistory.slice(-19), {
+          x: bounds.zoomDomain,
+          y: bounds.yZoomDomain,
+          vZoom: bounds.vZoom
+        }],
+        zoomDomain: nextZoomDomain,
+        yZoomDomain: nextYZoomDomain,
+        vZoom: nextVZoom
+      }));
     };
 
     window.addEventListener('mousemove', handleWindowMouseMove);
@@ -8585,18 +8771,24 @@ function PredictionView({ predictions, startDate, endDate, setStartDate, setEndD
       const deltaPxY = e.clientY - anchor.startClientY;
       const xSpan = anchor.origX.end - anchor.origX.start;
       const dxMs = -(deltaPxX / anchor.plotWidth) * xSpan;
-      setZoomDomain({
+      const nextX = {
         start: Math.round(anchor.origX.start + dxMs),
         end: Math.round(anchor.origX.end + dxMs)
-      });
+      };
       if (anchor.origY && anchor.wasYZoomed) {
         const ySpan = anchor.origY.max - anchor.origY.min;
         const dyVal = (deltaPxY / anchor.plotHeight) * ySpan;
-        setYZoomDomain({
-          min: anchor.origY.min + dyVal,
-          max: anchor.origY.max + dyVal
-        });
-        setVZoom(1);
+        setViewState((prev: PredictionViewState) => ({
+          ...prev,
+          zoomDomain: nextX,
+          yZoomDomain: {
+            min: anchor.origY!.min + dyVal,
+            max: anchor.origY!.max + dyVal
+          },
+          vZoom: 1
+        }));
+      } else {
+        setZoomDomain(nextX);
       }
     };
     const handlePanUp = () => {
@@ -8612,21 +8804,27 @@ function PredictionView({ predictions, startDate, endDate, setStartDate, setEndD
   }, [isPanningChart]);
 
   const stepBackZoom = () => {
-    setZoomHistory(prev => {
-      if (!prev.length) return prev;
-      const last = prev[prev.length - 1];
-      setZoomDomain(last.x);
-      setYZoomDomain(last.y);
-      setVZoom(last.vZoom);
-      return prev.slice(0, -1);
+    setViewState((prev: PredictionViewState) => {
+      if (!prev.zoomHistory.length) return prev;
+      const last = prev.zoomHistory[prev.zoomHistory.length - 1];
+      return {
+        ...prev,
+        zoomDomain: last.x,
+        yZoomDomain: last.y,
+        vZoom: last.vZoom,
+        zoomHistory: prev.zoomHistory.slice(0, -1)
+      };
     });
   };
 
   const zoomOut = () => {
-    setZoomDomain(null);
-    setYZoomDomain(null);
-    setVZoom(1);
-    setZoomHistory([]);
+    setViewState((prev: PredictionViewState) => ({
+      ...prev,
+      zoomDomain: null,
+      yZoomDomain: null,
+      vZoom: 1,
+      zoomHistory: []
+    }));
   };
 
   return (
