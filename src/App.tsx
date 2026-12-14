@@ -823,6 +823,286 @@ function calculate18Point6YearDatums(
   return { hat: fineMax, lat: fineMin };
 }
 
+const gaussianSolve = (A: number[][], b: number[]) => {
+  const n = b.length;
+  for (let i = 0; i < n; i++) {
+    let max = i;
+    for (let k = i + 1; k < n; k++) {
+      if (Math.abs(A[k][i]) > Math.abs(A[max][i])) max = k;
+    }
+    [A[i], A[max]] = [A[max], A[i]];
+    [b[i], b[max]] = [b[max], b[i]];
+
+    for (let k = i + 1; k < n; k++) {
+      const factor = A[k][i] / A[i][i];
+      b[k] -= factor * b[i];
+      for (let j = i; j < n; j++) {
+        A[k][j] -= factor * A[i][j];
+      }
+    }
+  }
+
+  const x = new Array(n).fill(0);
+  for (let i = n - 1; i >= 0; i--) {
+    if (Math.abs(A[i][i]) < 1e-12) {
+      x[i] = 0;
+      continue;
+    }
+    let sum = 0;
+    for (let j = i + 1; j < n; j++) {
+      sum += A[i][j] * x[j];
+    }
+    x[i] = (b[i] - sum) / A[i][i];
+  }
+  return x;
+};
+
+const solveLeastSquares = (t: number[], y: number[], comps: string[]) => {
+  // Solve y = Z0 + sum(Ai cos(wi t) + Bi sin(wi t))
+  const numRows = t.length;
+  const numComps = comps.length;
+  const numParams = 1 + 2 * numComps;
+
+  // Construct Matrix A and vector b using Typed Arrays for performance
+  const A = new Float64Array(numParams * numParams);
+  const b = new Float64Array(numParams);
+
+  const f_list = new Float64Array(comps.map(c => 2 * Math.PI * HARMONIC_FREQS[c].f));
+  const rowVals = new Float64Array(numParams);
+
+  for (let i = 0; i < numRows; i++) {
+    const ti = t[i];
+    rowVals[0] = 1;
+    for (let j = 0; j < numComps; j++) {
+      const angle = f_list[j] * ti;
+      rowVals[1 + 2 * j] = Math.cos(angle);
+      rowVals[1 + 2 * j + 1] = Math.sin(angle);
+    }
+
+    const yi = y[i];
+    for (let r = 0; r < numParams; r++) {
+      const rv_r = rowVals[r];
+      const offset = r * numParams;
+      for (let c = r; c < numParams; c++) {
+        A[offset + c] += rv_r * rowVals[c];
+      }
+      b[r] += rv_r * yi;
+    }
+  }
+
+  // Fill symmetric part
+  for (let r = 0; r < numParams; r++) {
+    for (let c = 0; c < r; c++) {
+      A[r * numParams + c] = A[c * numParams + r];
+    }
+  }
+
+  // Convert back to 2D array for gaussianSolve (minimal overhead since n is small)
+  const A2D: number[][] = [];
+  for (let i = 0; i < numParams; i++) {
+    A2D.push(Array.from(A.slice(i * numParams, (i + 1) * numParams)));
+  }
+  const bArr = Array.from(b);
+
+  // Apply Tikhonov Regularization
+  for (let r = 1; r < numParams; r++) {
+    A2D[r][r] += 0.0001 * numRows;
+  }
+
+  const x = gaussianSolve(A2D, bArr);
+  return x;
+};
+
+interface PrioritySegmentSample {
+  index: number;
+  timeMs: number;
+  value: number;
+}
+
+interface PrioritySegmentResult {
+  samples: PrioritySegmentSample[];
+  didPrioritize: boolean;
+  startMs: number;
+  endMs: number;
+  durationHours: number;
+  mean: number;
+  yearMeans: Map<number, number>;
+}
+
+const selectPriorityContinuousData = (samples: PrioritySegmentSample[]): PrioritySegmentResult => {
+  if (!samples.length) {
+    return {
+      samples: [],
+      didPrioritize: false,
+      startMs: 0,
+      endMs: 0,
+      durationHours: 0,
+      mean: 0,
+      yearMeans: new Map()
+    };
+  }
+
+  const diffs: number[] = [];
+  const stepLimit = Math.min(samples.length - 1, 500);
+  for (let i = 0; i < stepLimit; i++) {
+    const d = samples[i + 1].timeMs - samples[i].timeMs;
+    if (d > 0) diffs.push(d);
+  }
+  let medianDtMs = 3600000;
+  if (diffs.length > 0) {
+    diffs.sort((a, b) => a - b);
+    medianDtMs = diffs[Math.floor(diffs.length / 2)];
+  }
+
+  const gapThresholdMs = Math.max(72 * 3600000, Math.min(7 * 24 * 3600000, medianDtMs * 24));
+
+  const yearStats = new Map<number, { sum: number; count: number; minMs: number; maxMs: number }>();
+  let totalSum = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    totalSum += s.value;
+    const yr = new Date(s.timeMs).getUTCFullYear();
+    const st = yearStats.get(yr);
+    if (!st) {
+      yearStats.set(yr, { sum: s.value, count: 1, minMs: s.timeMs, maxMs: s.timeMs });
+    } else {
+      st.sum += s.value;
+      st.count++;
+      if (s.timeMs < st.minMs) st.minMs = s.timeMs;
+      if (s.timeMs > st.maxMs) st.maxMs = s.timeMs;
+    }
+  }
+
+  const allYearMeans = new Map<number, number>();
+  const qualifiedYearMeans = new Map<number, number>();
+  yearStats.forEach((st, yr) => {
+    const m = st.sum / st.count;
+    allYearMeans.set(yr, m);
+    if (st.count >= 24 && (st.maxMs - st.minMs) >= 48 * 3600000) {
+      qualifiedYearMeans.set(yr, m);
+    }
+  });
+  if (qualifiedYearMeans.size < 2) {
+    yearStats.forEach((st, yr) => {
+      if (st.count >= 12) {
+        qualifiedYearMeans.set(yr, st.sum / st.count);
+      }
+    });
+  }
+
+  let minAnnualMean = Infinity;
+  let maxAnnualMean = -Infinity;
+  qualifiedYearMeans.forEach((m) => {
+    if (m < minAnnualMean) minAnnualMean = m;
+    if (m > maxAnnualMean) maxAnnualMean = m;
+  });
+  const hasExtremeAnnualMslDiff = qualifiedYearMeans.size >= 2 && (maxAnnualMean - minAnnualMean) > 0.5;
+
+  const segments: PrioritySegmentSample[][] = [];
+  let currentSeg: PrioritySegmentSample[] = [samples[0]];
+  let lastQualYr: number | null = (() => {
+    const y0 = new Date(samples[0].timeMs).getUTCFullYear();
+    return qualifiedYearMeans.has(y0) ? y0 : null;
+  })();
+  let maxGapHours = 0;
+
+  for (let i = 1; i < samples.length; i++) {
+    const prev = samples[i - 1];
+    const curr = samples[i];
+    const gapMs = curr.timeMs - prev.timeMs;
+    const gapHours = gapMs / 3600000;
+    if (gapHours > maxGapHours) maxGapHours = gapHours;
+
+    const currYr = new Date(curr.timeMs).getUTCFullYear();
+    let splitByAnnualJump = false;
+    if (hasExtremeAnnualMslDiff && qualifiedYearMeans.has(currYr)) {
+      if (lastQualYr !== null && currYr !== lastQualYr) {
+        const diff = Math.abs(qualifiedYearMeans.get(currYr)! - qualifiedYearMeans.get(lastQualYr)!);
+        if (diff > 0.5) splitByAnnualJump = true;
+      }
+      lastQualYr = currYr;
+    }
+
+    if (gapMs > gapThresholdMs || splitByAnnualJump) {
+      segments.push(currentSeg);
+      currentSeg = [curr];
+    } else {
+      currentSeg.push(curr);
+    }
+  }
+  if (currentSeg.length > 0) segments.push(currentSeg);
+
+  const totalStartMs = samples[0].timeMs;
+  const totalEndMs = samples[samples.length - 1].timeMs;
+  const totalSpanHours = (totalEndMs - totalStartMs) / 3600000;
+
+  let activeSpanHours = 0;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    activeSpanHours += (seg[seg.length - 1].timeMs - seg[0].timeMs) / 3600000;
+  }
+  const coverageRatio = totalSpanHours > 0 ? activeSpanHours / totalSpanHours : 1;
+  const isLongDiscontinuous =
+    totalSpanHours >= 30 * 24 &&
+    segments.length > 1 &&
+    (maxGapHours >= 7 * 24 || coverageRatio < 0.8);
+
+  if (!isLongDiscontinuous && !hasExtremeAnnualMslDiff) {
+    return {
+      samples,
+      didPrioritize: false,
+      startMs: totalStartMs,
+      endMs: totalEndMs,
+      durationHours: totalSpanHours,
+      mean: totalSum / samples.length,
+      yearMeans: allYearMeans
+    };
+  }
+
+  const segStats = segments.map((seg) => ({
+    seg,
+    startMs: seg[0].timeMs,
+    endMs: seg[seg.length - 1].timeMs,
+    durHours: (seg[seg.length - 1].timeMs - seg[0].timeMs) / 3600000
+  }));
+
+  const eligible = segStats.filter(s => s.durHours >= 14 * 24 && s.seg.length >= 12);
+  let chosen = segStats[segStats.length - 1];
+
+  if (eligible.length > 0) {
+    let maxDur = 0;
+    for (let i = 0; i < eligible.length; i++) {
+      if (eligible[i].durHours > maxDur) maxDur = eligible[i].durHours;
+    }
+    const capDays = hasExtremeAnnualMslDiff ? 30 : 60;
+    const substantialThreshold = Math.max(14 * 24, Math.min(capDays * 24, maxDur * 0.5));
+    const substantial = eligible.filter(s => s.durHours >= substantialThreshold);
+    chosen = substantial[substantial.length - 1];
+  } else {
+    let best = segStats[0];
+    for (let i = 1; i < segStats.length; i++) {
+      const cand = segStats[i];
+      if (cand.durHours > best.durHours * 1.1 || (cand.durHours >= best.durHours * 0.9 && cand.seg.length >= best.seg.length)) {
+        best = cand;
+      }
+    }
+    chosen = best;
+  }
+
+  let chosenSum = 0;
+  for (let i = 0; i < chosen.seg.length; i++) chosenSum += chosen.seg[i].value;
+
+  return {
+    samples: chosen.seg,
+    didPrioritize: chosen.seg.length < samples.length,
+    startMs: chosen.startMs,
+    endMs: chosen.endMs,
+    durationHours: chosen.durHours,
+    mean: chosenSum / chosen.seg.length,
+    yearMeans: allYearMeans
+  };
+};
+
 interface PartialModifier {
   startMs: number;
   endMs: number;
@@ -1167,97 +1447,7 @@ export default function App() {
       return updated;
   };
 
-  const solveLeastSquares = (t: number[], y: number[], comps: string[]) => {
-    // Solve y = Z0 + sum(Ai cos(wi t) + Bi sin(wi t))
-    const numRows = t.length;
-    const numComps = comps.length;
-    const numParams = 1 + 2 * numComps;
-
-    // Construct Matrix A and vector b using Typed Arrays for performance
-    const A = new Float64Array(numParams * numParams);
-    const b = new Float64Array(numParams);
-
-    const f_list = new Float64Array(comps.map(c => 2 * Math.PI * HARMONIC_FREQS[c].f));
-    const rowVals = new Float64Array(numParams);
-    
-    for (let i = 0; i < numRows; i++) {
-        const ti = t[i];
-        rowVals[0] = 1;
-        for (let j = 0; j < numComps; j++) {
-            const angle = f_list[j] * ti;
-            rowVals[1 + 2 * j] = Math.cos(angle);
-            rowVals[1 + 2 * j + 1] = Math.sin(angle);
-        }
-
-        const yi = y[i];
-        for (let r = 0; r < numParams; r++) {
-            const rv_r = rowVals[r];
-            const offset = r * numParams;
-            for (let c = r; c < numParams; c++) { 
-                A[offset + c] += rv_r * rowVals[c];
-            }
-            b[r] += rv_r * yi;
-        }
-    }
-
-    // Fill symmetric part
-    for (let r = 0; r < numParams; r++) {
-        for (let c = 0; c < r; c++) {
-            A[r * numParams + c] = A[c * numParams + r];
-        }
-    }
-
-    // Convert back to 2D array for gaussianSolve (minimal overhead since n is small)
-    const A2D: number[][] = [];
-    for (let i = 0; i < numParams; i++) {
-        A2D.push(Array.from(A.slice(i * numParams, (i + 1) * numParams)));
-    }
-    const bArr = Array.from(b);
-    
-    // Apply Tikhonov Regularization
-    for (let r = 1; r < numParams; r++) {
-        A2D[r][r] += 0.0001 * numRows;
-    }
-
-    const x = gaussianSolve(A2D, bArr);
-    return x;
-  };
-
-  const gaussianSolve = (A: number[][], b: number[]) => {
-    const n = b.length;
-    for (let i = 0; i < n; i++) {
-        let max = i;
-        for (let k = i + 1; k < n; k++) {
-            if (Math.abs(A[k][i]) > Math.abs(A[max][i])) max = k;
-        }
-        [A[i], A[max]] = [A[max], A[i]];
-        [b[i], b[max]] = [b[max], b[i]];
-
-        for (let k = i + 1; k < n; k++) {
-            const factor = A[k][i] / A[i][i];
-            b[k] -= factor * b[i];
-            for (let j = i; j < n; j++) {
-                A[k][j] -= factor * A[i][j];
-            }
-        }
-    }
-
-    const x = new Array(n).fill(0);
-    for (let i = n - 1; i >= 0; i--) {
-        if (Math.abs(A[i][i]) < 1e-12) {
-            x[i] = 0;
-            continue;
-        }
-        let sum = 0;
-        for (let j = i + 1; j < n; j++) {
-            sum += A[i][j] * x[j];
-        }
-        x[i] = (b[i] - sum) / A[i][i];
-    }
-    return x;
-  };
-
-  const runAnalysis = (rawRows: any[], sensorToUse?: string, vOffset: number = verticalOffset, tOffset: number = timeOffset, activeMods: PartialModifier[] = modifiers, useDeTiding: boolean = isDeTiding, combSettings: any = combinationSettings, interpSettings: any = interpolationSettings, forceFullAnalysis: boolean = isFullAnalysisRun, overrideFilterWindow?: number, method: 'ols' | 'fft' = harmonicMethod, usePembersihan: boolean = isPembersihanActive, useFilter: boolean = isFilterActive, hDataSelection: string = harmonicDataSelection, overrideSensors?: string[], useGeneralOutlierFilter: boolean = excludeGeneralOutlier) => {
+  const runAnalysis = (rawRows: any[], sensorToUse?: string, vOffset: number = verticalOffset, tOffset: number = timeOffset, activeMods: PartialModifier[] = modifiers, useDeTiding: boolean = isDeTiding, combSettings: any = combinationSettings, interpSettings: any = interpolationSettings, forceFullAnalysis: boolean = isFullAnalysisRun, overrideFilterWindow?: number, method: 'ols' | 'fft' = harmonicMethod, usePembersihan: boolean = isPembersihanActive, useFilter: boolean = isFilterActive, hDataSelection: string = harmonicDataSelection, overrideSensors?: string[], useGeneralOutlierFilter: boolean = excludeGeneralOutlier, overridePredictedLevels?: (number | undefined)[]) => {
     if (!rawRows.length) return;
     if (isProcessing.current) return;
     const currentSensor = sensorToUse || selectedSensor;
@@ -1613,7 +1803,44 @@ export default function App() {
                     setLoadingMessage('MENDETEKSI OUTLIER HARMONIK...');
                     await yieldTick();
                 }
-                const rayleighCriterionFreqRough = 1.0 / durationHoursCheck;
+
+                const rawPrioritySamples: PrioritySegmentSample[] = [];
+                for (let i = 0; i < processed.length; i++) {
+                    const v = processed[i].raw;
+                    if (!isNaN(v)) {
+                        rawPrioritySamples.push({ index: i, timeMs: processed[i].timestamp.getTime(), value: v });
+                    }
+                }
+                const rawPriority = selectPriorityContinuousData(rawPrioritySamples);
+                const predDurationHours = rawPriority.didPrioritize && rawPriority.durationHours > 0 ? rawPriority.durationHours : durationHoursCheck;
+                const predIsInsufficient = predDurationHours < 14 * 24;
+                const predBaseMean = rawPriority.didPrioritize ? rawPriority.mean : meanRaw;
+                const predStartH = (rawPriority.startMs - baseTimeRef) / 3600000;
+                const predEndH = (rawPriority.endMs - baseTimeRef) / 3600000;
+                const predMidH = (predStartH + predEndH) / 2;
+
+                let predSlope = roughSlope;
+                if (rawPriority.didPrioritize) {
+                    roughZ0 = predBaseMean;
+                    if (!predIsInsufficient && rawPriority.samples.length > 0) {
+                        let sX = 0, sY = 0, sXY = 0, sX2 = 0;
+                        const pLen = rawPriority.samples.length;
+                        for (let i = 0; i < pLen; i++) {
+                            const s = rawPriority.samples[i];
+                            const dH = ((s.timeMs - baseTimeRef) / 3600000) - predMidH;
+                            sX += dH;
+                            sY += s.value;
+                            sXY += dH * s.value;
+                            sX2 += dH * dH;
+                        }
+                        const pDenom = pLen * sX2 - sX * sX;
+                        predSlope = pDenom !== 0 ? (pLen * sXY - sX * sY) / pDenom : 0;
+                    } else {
+                        predSlope = 0;
+                    }
+                }
+
+                const rayleighCriterionFreqRough = 1.0 / Math.max(1, predDurationHours);
                 const priorityListRough = ['M2', 'S2', 'K1', 'O1', 'N2', 'K2', 'P1', 'M4', 'MS4', 'Q1', 'J1', '2N2', 'MU2', 'NU2', 'L2', 'T2', 'S4', 'M6', 'S6', 'MN4', 'MSf', 'Mf', 'Mm', 'Ssa', 'Sa', 'E2', 'La2', 'M3', 'M8', 'MKS2', 'MSqm', 'Mtm', 'N4', 'R2', 'S1'];
                 Object.keys(HARMONIC_FREQS).forEach(k => {
                     if (!priorityListRough.includes(k)) priorityListRough.push(k);
@@ -1631,27 +1858,24 @@ export default function App() {
                      }
                      if (canAdd) autoOutlierComps.push(c);
                 });
-                const roughCompsToFit = autoOutlierComps.filter(c => HARMONIC_FREQS[c] !== undefined);
+                const activeSamplesForFit = rawPriority.didPrioritize ? rawPriority.samples : rawPrioritySamples;
+                const maxRoughComps = Math.max(1, Math.floor((activeSamplesForFit.length - 3) / 4));
+                const roughCompsToFit = autoOutlierComps.filter(c => HARMONIC_FREQS[c] !== undefined).slice(0, maxRoughComps);
 
-                if (!_isInsufficient && nRaw > 0) {
-                    const roughStep = nRaw > 12000 ? Math.ceil(nRaw / 12000) : 1;
+                if (!predIsInsufficient && activeSamplesForFit.length >= 12) {
+                    const roughStep = activeSamplesForFit.length > 12000 ? Math.ceil(activeSamplesForFit.length / 12000) : 1;
                     const t_hours_rough: number[] = [];
                     const y_raw_detrended: number[] = [];
-                    let validSeen = 0;
-                    for (let i = 0; i < processed.length; i++) {
-                        const v = processed[i].raw;
-                        if (!isNaN(v)) {
-                            if (validSeen % roughStep === 0) {
-                                const tH = (processed[i].timestamp.getTime() - baseTimeRef) / 3600000;
-                                t_hours_rough.push(tH);
-                                y_raw_detrended.push(v - roughSlope * tH);
-                            }
-                            validSeen++;
-                        }
+                    for (let i = 0; i < activeSamplesForFit.length; i += roughStep) {
+                        const s = activeSamplesForFit[i];
+                        const tH = (s.timeMs - baseTimeRef) / 3600000;
+                        t_hours_rough.push(tH);
+                        const dH = rawPriority.didPrioritize ? (tH - predMidH) : tH;
+                        y_raw_detrended.push(s.value - predSlope * dH);
                     }
 
                     roughSolution = solveLeastSquares(t_hours_rough, y_raw_detrended, roughCompsToFit);
-                    roughZ0 = roughSolution[0] ?? meanRaw;
+                    roughZ0 = Number.isFinite(roughSolution[0]) ? roughSolution[0] : predBaseMean;
                     let roughHatAmpSum = 0;
                     for (let i = 0; i < roughCompsToFit.length; i++) {
                         const a = roughSolution[1 + 2 * i] || 0;
@@ -1668,7 +1892,7 @@ export default function App() {
                 const roughFreqs = roughCompsToFit.map(comp => 2 * Math.PI * (HARMONIC_FREQS[comp]?.f || 0));
                 const roughAmpsA = roughCompsToFit.map((_, i) => roughSolution[1 + 2 * i] || 0);
                 const roughAmpsB = roughCompsToFit.map((_, i) => roughSolution[1 + 2 * i + 1] || 0);
-                const hasRoughHarm = !_isInsufficient && roughSolution.length > 0;
+                const hasRoughHarm = !predIsInsufficient && roughSolution.length > 0;
 
                 let residualSumX2 = 0;
                 let residualCount = 0;
@@ -1676,7 +1900,10 @@ export default function App() {
                 for (let idx = 0; idx < processed.length; idx++) {
                     const r = processed[idx];
                     const tHour = (r.timestamp.getTime() - baseTimeRef) / 3600000;
-                    let predictedLevel = roughZ0 + roughSlope * tHour;
+                    const slopeDeltaH = rawPriority.didPrioritize
+                        ? (Math.max(predStartH, Math.min(predEndH, tHour)) - predMidH)
+                        : tHour;
+                    let predictedLevel = roughZ0 + predSlope * slopeDeltaH;
                     if (hasRoughHarm) {
                         for (let i = 0; i < roughCompsToFit.length; i++) {
                             const arg = roughFreqs[i] * tHour;
@@ -1685,7 +1912,10 @@ export default function App() {
                     }
                     (r as any).predictedLevel = predictedLevel;
                     if (!isNaN(r.raw)) {
-                        const res = r.raw - predictedLevel;
+                        const yrShift = rawPriority.didPrioritize
+                            ? ((rawPriority.yearMeans.get(r.timestamp.getUTCFullYear()) ?? predBaseMean) - predBaseMean)
+                            : 0;
+                        const res = (r.raw - yrShift) - predictedLevel;
                         residualSumX2 += res * res;
                         residualCount++;
                     }
@@ -1704,17 +1934,21 @@ export default function App() {
                         continue;
                     }
                     const predictedLevel = (r as any).predictedLevel;
-                    const residual = Math.abs(r.raw - predictedLevel);
+                    const yrShift = rawPriority.didPrioritize
+                        ? ((rawPriority.yearMeans.get(r.timestamp.getUTCFullYear()) ?? predBaseMean) - predBaseMean)
+                        : 0;
+                    const adjustedRaw = r.raw - yrShift;
+                    const residual = Math.abs(adjustedRaw - predictedLevel);
                     let isStatOutlier = false;
                     let isHarmonicOutlier = false;
 
                     if (useZScoreOutlier) {
-                        if (!_isInsufficient) {
+                        if (!predIsInsufficient) {
                             isHarmonicOutlier = residual > (zThreshold * stdResidual);
                         } else {
-                            isStatOutlier = Math.abs(r.raw - meanRaw) > (zThreshold * stdRaw);
+                            isStatOutlier = Math.abs(adjustedRaw - predBaseMean) > (zThreshold * stdRaw);
                         }
-                        if (r.raw > roughHAT + (zThreshold * stdResidual * 0.5) || r.raw < roughLAT - (zThreshold * stdResidual * 0.5)) {
+                        if (adjustedRaw > roughHAT + (zThreshold * stdResidual * 0.5) || adjustedRaw < roughLAT - (zThreshold * stdResidual * 0.5)) {
                             isHarmonicOutlier = true;
                         }
                     }
@@ -1736,6 +1970,15 @@ export default function App() {
             // Fast path on initial load: mark NaNs as outlier flag only
             for (let idx = 0; idx < processed.length; idx++) {
                 processed[idx].isOutlier = isNaN(processed[idx].raw);
+            }
+        }
+
+        if (!(usePembersihan || forceFullAnalysis) && overridePredictedLevels && overridePredictedLevels.length === processed.length) {
+            for (let idx = 0; idx < processed.length; idx++) {
+                const pv = overridePredictedLevels[idx];
+                if (typeof pv === 'number' && Number.isFinite(pv)) {
+                    (processed[idx] as any).predictedLevel = pv;
+                }
             }
         }
 
@@ -1931,34 +2174,78 @@ export default function App() {
             return;
         }
 
+        const finalPrioritySamples: PrioritySegmentSample[] = validForFinal.map((r, idx) => ({
+            index: idx,
+            timeMs: r.timestamp.getTime(),
+            value: r[yField]
+        }));
+        const finalPriority = selectPriorityContinuousData(finalPrioritySamples);
+        const activeFinalSamples = finalPriority.didPrioritize ? finalPriority.samples : finalPrioritySamples;
+
         const baseTime = baseTimeRef; // use the same Jan 1st ref
-        const t_hours = validForFinal.map(r => (r.timestamp.getTime() - baseTime) / 3600000);
-        const y_vals = validForFinal.map(r => r[yField]);
-        
-        let fittedZ0 = meanRaw;
+        const t_hours = activeFinalSamples.map(s => (s.timeMs - baseTime) / 3600000);
+        const y_vals = activeFinalSamples.map(s => s.value);
+
+        if (finalPriority.didPrioritize && constituentSet === 'AUTO') {
+            const segRayleigh = 1.0 / Math.max(1, finalPriority.durationHours);
+            const filteredComps: string[] = [];
+            for (let i = 0; i < compsToFit.length; i++) {
+                const c = compsToFit[i];
+                let canAdd = true;
+                for (let j = 0; j < filteredComps.length; j++) {
+                    if (Math.abs(HARMONIC_FREQS[c].f - HARMONIC_FREQS[filteredComps[j]].f) < segRayleigh) {
+                        canAdd = false;
+                        break;
+                    }
+                }
+                if (canAdd) filteredComps.push(c);
+            }
+            if (filteredComps.length > 0) compsToFit = filteredComps;
+        }
+
+        const isFinalInsufficient = finalPriority.didPrioritize
+            ? finalPriority.durationHours < 14 * 24
+            : _isInsufficient;
+
+        let fittedZ0 = finalPriority.didPrioritize ? finalPriority.mean : meanRaw;
         let results: ConstituentResult[] = [];
         
         let unifiedSlope = 0;
         let unifiedIntercept = fittedZ0;
         
-        if (!_isInsufficient) {
-            // First, calculate simple linear trend to detrend the data before harmonic analysis
-            let sumX = 0, sumY = 0, sumXY = 0, sumX2 = 0;
+        if (!isFinalInsufficient && t_hours.length > 1) {
             const n = t_hours.length;
+            let sumX = 0, sumY = 0;
             for (let i = 0; i < n; i++) {
                 sumX += t_hours[i];
                 sumY += y_vals[i];
+            }
+            const meanX = sumX / n;
+            const meanY = sumY / n;
+
+            let sumDX2 = 0, sumDXY = 0, sumXY = 0, sumX2 = 0;
+            for (let i = 0; i < n; i++) {
+                const dx = t_hours[i] - meanX;
+                const dy = y_vals[i] - meanY;
+                sumDX2 += dx * dx;
+                sumDXY += dx * dy;
                 sumXY += t_hours[i] * y_vals[i];
                 sumX2 += t_hours[i] * t_hours[i];
             }
-            unifiedSlope = (n * sumXY - sumX * sumY) / (n * sumX2 - sumX * sumX);
-            unifiedIntercept = (sumY - unifiedSlope * sumX) / n;
+            if (finalPriority.didPrioritize) {
+                unifiedSlope = sumDX2 !== 0 ? sumDXY / sumDX2 : 0;
+                unifiedIntercept = meanY;
+            } else {
+                const denom = n * sumX2 - sumX * sumX;
+                unifiedSlope = denom !== 0 ? (n * sumXY - sumX * sumY) / denom : 0;
+                unifiedIntercept = (sumY - unifiedSlope * sumX) / n;
+            }
             
             // Detrend the data
-            const y_detrended = y_vals.map((y, i) => y - (unifiedSlope * t_hours[i]));
+            const y_detrended = y_vals.map((y, i) => y - (unifiedSlope * (finalPriority.didPrioritize ? (t_hours[i] - meanX) : t_hours[i])));
 
             let solution: number[] = [];
-            fittedZ0 = meanRaw;
+            fittedZ0 = finalPriority.didPrioritize ? meanY : meanRaw;
 
             if (method === 'fft') {
                 fittedZ0 = unifiedIntercept;
@@ -2024,7 +2311,7 @@ export default function App() {
                 }));
             } else {
                 solution = solveLeastSquares(t_hours, y_detrended, compsToFit);
-                fittedZ0 = solution[0] || meanRaw;
+                fittedZ0 = Number.isFinite(solution[0]) ? solution[0] : (finalPriority.didPrioritize ? meanY : meanRaw);
                 
                 // Calculate residuals for ANOVA/SNR
                 let residualVariance = 0;
@@ -3860,6 +4147,9 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                     z0={z0} 
                     trend={linearTrend} 
                     datums={datums} 
+                    harmonicResults={harmonicResults}
+                    predictions={predictions}
+                    useTrendInPrediction={useTrendInPrediction}
                     title={chartTitle}
                     stationId={stationId}
                     sessionDbCreds={sessionDbCreds}
@@ -4498,7 +4788,7 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
 
 // --- SUB-VIEWS ---
 
-function DashboardView({ records, z0, trend, datums, title, stationId, sessionDbCreds, availableSensors, selectedSensor, onSelectSensor, onNavigateToValidate, onNavigateToConnect, rawData, validCache, runAnalysis, setRecords, visibleSensors, setVisibleSensors, modifiers, setModifiers, verticalOffset, setVerticalOffset, timeOffset, setTimeOffset, onReset, isDeTiding, setIsDeTiding, combinationSettings, setCombinationSettings, setShowCombinationModal, interpolationSettings, setInterpolationSettings, runInterpolation, viewState, setViewState }: any) {
+function DashboardView({ records, z0, trend, datums, harmonicResults, predictions, useTrendInPrediction, title, stationId, sessionDbCreds, availableSensors, selectedSensor, onSelectSensor, onNavigateToValidate, onNavigateToConnect, rawData, validCache, runAnalysis, setRecords, visibleSensors, setVisibleSensors, modifiers, setModifiers, verticalOffset, setVerticalOffset, timeOffset, setTimeOffset, onReset, isDeTiding, setIsDeTiding, combinationSettings, setCombinationSettings, setShowCombinationModal, interpolationSettings, setInterpolationSettings, runInterpolation, viewState, setViewState }: any) {
   const {
     isControlsOpen,
     hiddenLines,
@@ -4618,6 +4908,17 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
   }, []);
   
   const [mslResult, setMslResult] = useState<string | null>(null);
+  const [fitResult, setFitResult] = useState<{
+    success: boolean;
+    scopeLabel: string;
+    sensor: string;
+    sourceLabel?: string;
+    obsMean?: number;
+    predMean?: number;
+    offset?: number;
+    pointCount?: number;
+    message?: string;
+  } | null>(null);
 
   const handleCalculateMSL = () => {
     let sum = 0;
@@ -4648,6 +4949,339 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
     } else {
         setMslResult("Tidak ada data valid yang dapat dihitung di area ini.");
     }
+  };
+
+  const handleFitToPrediction = () => {
+    if (!records.length || !selectedSensor) return;
+
+    const isZoomed = Boolean(zoomDomain);
+    const rangeStartMs = zoomDomain ? zoomDomain.start : records[0].timestamp.getTime();
+    const rangeEndMs = zoomDomain ? zoomDomain.end : records[records.length - 1].timestamp.getTime();
+    const scopeLabel = isZoomed ? 'Bagian Grafik (Zoom In)' : 'Seluruh Data';
+
+    let obsSum = 0;
+    let obsCount = 0;
+    for (let i = 0; i < records.length; i++) {
+      const r = records[i];
+      const timeMs = r.timestamp.getTime();
+      if (timeMs < rangeStartMs || timeMs > rangeEndMs) continue;
+      const v = validCache?.[selectedSensor]?.[i]?.filtered ?? r.filtered;
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        obsSum += v;
+        obsCount++;
+      }
+    }
+
+    if (obsCount === 0) {
+      setFitResult({
+        success: false,
+        scopeLabel,
+        sensor: selectedSensor,
+        message: 'Tidak ada data pengamatan valid pada rentang grafik yang dipilih.'
+      });
+      return;
+    }
+
+    const obsMean = obsSum / obsCount;
+    const predSeries: (number | undefined)[] = new Array(records.length).fill(undefined);
+    let sourceLabel = '';
+
+    // Tier 1: Existing predictedLevel on chart records
+    let tier1Count = 0;
+    for (let i = 0; i < records.length; i++) {
+      const pVal = records[i].predictedLevel;
+      if (typeof pVal === 'number' && Number.isFinite(pVal)) {
+        predSeries[i] = pVal;
+        const tMs = records[i].timestamp.getTime();
+        if (tMs >= rangeStartMs && tMs <= rangeEndMs) tier1Count++;
+      }
+    }
+    if (tier1Count > 0) {
+      sourceLabel = 'Kurva Prediksi Grafik';
+    }
+
+    // Tier 2: Harmonic analysis constants (harmonicResults + z0)
+    if (tier1Count === 0 && Array.isArray(harmonicResults) && harmonicResults.length > 0) {
+      const t0 = records[0].timestamp.getTime();
+      const yearRef = records[0].timestamp.getUTCFullYear();
+      const baseTimeRef = Date.UTC(yearRef, 0, 1, 0, 0, 0);
+      const astroByYear = new Map<number, any>();
+      const nodalByYearComp = new Map<string, { f: number; u: number }>();
+      const slopeToUse = useTrendInPrediction
+        ? (trend?.ssaTrend?.slope || trend?.robustStlTrend?.slope || trend?.slope || 0)
+        : 0;
+      const baseZ0 = typeof z0 === 'number' && Number.isFinite(z0) ? z0 : 0;
+
+      for (let i = 0; i < records.length; i++) {
+        const d: Date = records[i].timestamp;
+        const yr = d.getUTCFullYear();
+        let astro = astroByYear.get(yr);
+        if (!astro) {
+          astro = getAstroArgs(yr);
+          astroByYear.set(yr, astro);
+        }
+        const tRef = (d.getTime() - baseTimeRef) / 3600000;
+        let val = baseZ0;
+        for (let k = 0; k < harmonicResults.length; k++) {
+          const res = harmonicResults[k];
+          const cacheKey = `${yr}_${res.comp}`;
+          let nodal = nodalByYearComp.get(cacheKey);
+          if (!nodal) {
+            nodal = getNodalCorrections(astro, res.comp);
+            nodalByYearComp.set(cacheKey, nodal);
+          }
+          const w = 2 * Math.PI * res.freq;
+          val += res.amp * nodal.f * Math.cos(w * tRef + (res.v0 + nodal.u - res.phase) * (Math.PI / 180));
+        }
+        if (slopeToUse !== 0) {
+          val += slopeToUse * ((d.getTime() - t0) / 3600000);
+        }
+        predSeries[i] = val;
+      }
+      sourceLabel = 'Model Konstanta Harmonik';
+    }
+
+    // Tier 3: Generated Predictions tab series interpolated to record timestamps
+    if (!sourceLabel && Array.isArray(predictions) && predictions.length > 0) {
+      let pIdx = 0;
+      let tier3Count = 0;
+      const maxInterpGapMs = 3 * 3600000;
+      for (let i = 0; i < records.length; i++) {
+        const tMs = records[i].timestamp.getTime();
+        while (pIdx < predictions.length - 1 && predictions[pIdx + 1]?.timestamp?.getTime?.() < tMs) {
+          pIdx++;
+        }
+        const p0 = predictions[pIdx];
+        const p0Ms = p0?.timestamp?.getTime?.();
+        if (p0Ms === undefined) continue;
+        if (Math.abs(p0Ms - tMs) <= 60000 && typeof p0.value === 'number' && Number.isFinite(p0.value)) {
+          predSeries[i] = p0.value;
+        } else if (pIdx < predictions.length - 1) {
+          const p1 = predictions[pIdx + 1];
+          const p1Ms = p1?.timestamp?.getTime?.();
+          if (
+            p1Ms !== undefined &&
+            tMs >= p0Ms &&
+            tMs <= p1Ms &&
+            (p1Ms - p0Ms) <= maxInterpGapMs &&
+            typeof p0.value === 'number' && Number.isFinite(p0.value) &&
+            typeof p1.value === 'number' && Number.isFinite(p1.value)
+          ) {
+            const frac = p1Ms === p0Ms ? 0 : (tMs - p0Ms) / (p1Ms - p0Ms);
+            predSeries[i] = p0.value + frac * (p1.value - p0.value);
+          }
+        }
+        if (typeof predSeries[i] === 'number' && Number.isFinite(predSeries[i] as number) && tMs >= rangeStartMs && tMs <= rangeEndMs) {
+          tier3Count++;
+        }
+      }
+      if (tier3Count > 0) {
+        sourceLabel = 'Deret Prediksi (Tab Predictions)';
+      } else {
+        predSeries.fill(undefined);
+      }
+    }
+
+    // Tier 4: Automatic rough harmonic prediction (prioritizing latest longest continuous data when discontinuous or extreme annual MSL shifts exist)
+    if (!sourceLabel) {
+      const yearRef = records[0].timestamp.getUTCFullYear();
+      const baseTimeRef = Date.UTC(yearRef, 0, 1, 0, 0, 0);
+
+      const allValidSamples: PrioritySegmentSample[] = [];
+      for (let i = 0; i < records.length; i++) {
+        const v = validCache?.[selectedSensor]?.[i]?.filtered ?? records[i].filtered;
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          allValidSamples.push({
+            index: i,
+            timeMs: records[i].timestamp.getTime(),
+            value: v
+          });
+        }
+      }
+
+      if (allValidSamples.length === 0) {
+        setFitResult({
+          success: false,
+          scopeLabel,
+          sensor: selectedSensor,
+          message: 'Tidak ada data valid untuk membentuk prediksi acuan.'
+        });
+        return;
+      }
+
+      const priority = selectPriorityContinuousData(allValidSamples);
+      const activeSamples = priority.samples;
+      const startH = (priority.startMs - baseTimeRef) / 3600000;
+      const endH = (priority.endMs - baseTimeRef) / 3600000;
+      const midH = (startH + endH) / 2;
+
+      if (priority.durationHours >= 14 * 24 && activeSamples.length >= 12) {
+        let sX = 0, sY = 0, sXY = 0, sX2 = 0;
+        for (let i = 0; i < activeSamples.length; i++) {
+          const s = activeSamples[i];
+          const tH = (s.timeMs - baseTimeRef) / 3600000;
+          const dH = priority.didPrioritize ? (tH - midH) : tH;
+          sX += dH;
+          sY += s.value;
+          sXY += dH * s.value;
+          sX2 += dH * dH;
+        }
+        const denom = activeSamples.length * sX2 - sX * sX;
+        const roughSlope = denom !== 0 ? (activeSamples.length * sXY - sX * sY) / denom : 0;
+
+        const rayleighFreq = 1.0 / Math.max(1, priority.durationHours);
+        const priorityList = ['M2', 'S2', 'K1', 'O1', 'N2', 'K2', 'P1', 'M4', 'MS4', 'Q1', 'J1', '2N2', 'MU2', 'NU2', 'L2', 'T2', 'S4', 'M6', 'S6', 'MN4', 'MSf', 'Mf', 'Mm', 'Ssa', 'Sa', 'E2', 'La2', 'M3', 'M8', 'MKS2', 'MSqm', 'Mtm', 'N4', 'R2', 'S1'];
+        Object.keys(HARMONIC_FREQS).forEach(k => {
+          if (!priorityList.includes(k)) priorityList.push(k);
+        });
+
+        const maxCompsAllowed = Math.max(1, Math.floor((activeSamples.length - 3) / 4));
+        const compsToFit: string[] = [];
+        for (let i = 0; i < priorityList.length && compsToFit.length < maxCompsAllowed; i++) {
+          const c = priorityList[i];
+          if (!HARMONIC_FREQS[c]) continue;
+          let canAdd = true;
+          for (let j = 0; j < compsToFit.length; j++) {
+            if (Math.abs(HARMONIC_FREQS[c].f - HARMONIC_FREQS[compsToFit[j]].f) < rayleighFreq) {
+              canAdd = false;
+              break;
+            }
+          }
+          if (canAdd) compsToFit.push(c);
+        }
+
+        const step = activeSamples.length > 12000 ? Math.ceil(activeSamples.length / 12000) : 1;
+        const tFit: number[] = [];
+        const yFit: number[] = [];
+        for (let i = 0; i < activeSamples.length; i += step) {
+          const s = activeSamples[i];
+          const tH = (s.timeMs - baseTimeRef) / 3600000;
+          const dH = priority.didPrioritize ? (tH - midH) : tH;
+          tFit.push(tH);
+          yFit.push(s.value - roughSlope * dH);
+        }
+
+        const sol = solveLeastSquares(tFit, yFit, compsToFit);
+        const roughZ0 = Number.isFinite(sol[0]) ? sol[0] : priority.mean;
+        const freqs = compsToFit.map(c => 2 * Math.PI * HARMONIC_FREQS[c].f);
+        const ampsA = compsToFit.map((_, idx) => sol[1 + 2 * idx] || 0);
+        const ampsB = compsToFit.map((_, idx) => sol[1 + 2 * idx + 1] || 0);
+
+        for (let i = 0; i < records.length; i++) {
+          const tH = (records[i].timestamp.getTime() - baseTimeRef) / 3600000;
+          const dH = priority.didPrioritize
+            ? (Math.max(startH, Math.min(endH, tH)) - midH)
+            : tH;
+          let pVal = roughZ0 + roughSlope * dH;
+          for (let j = 0; j < compsToFit.length; j++) {
+            const arg = freqs[j] * tH;
+            pVal += ampsA[j] * Math.cos(arg) + ampsB[j] * Math.sin(arg);
+          }
+          predSeries[i] = pVal;
+        }
+        sourceLabel = priority.didPrioritize
+          ? 'Prediksi Harmonik (Data Kontinu Terbaru Terpanjang)'
+          : 'Prediksi Harmonik Otomatis';
+      } else {
+        if (!priority.didPrioritize && !isZoomed) {
+          setFitResult({
+            success: false,
+            scopeLabel,
+            sensor: selectedSensor,
+            message: 'Data pengamatan kurang dari 14 hari atau terlalu sedikit dan belum ada model prediksi/harmonik acuan. Jalankan Analisis Harmonik atau zoom ke rentang grafik tertentu terlebih dahulu.'
+          });
+          return;
+        }
+        for (let i = 0; i < records.length; i++) {
+          predSeries[i] = priority.mean;
+        }
+        sourceLabel = priority.didPrioritize
+          ? 'Rerata Data Kontinu Terbaru Terpanjang'
+          : 'Rerata Keseluruhan Data (Baseline)';
+      }
+    }
+
+    let predSum = 0;
+    let predCount = 0;
+    for (let i = 0; i < records.length; i++) {
+      const tMs = records[i].timestamp.getTime();
+      if (tMs < rangeStartMs || tMs > rangeEndMs) continue;
+      const pv = predSeries[i];
+      if (typeof pv === 'number' && Number.isFinite(pv)) {
+        predSum += pv;
+        predCount++;
+      }
+    }
+
+    if (predCount === 0) {
+      setFitResult({
+        success: false,
+        scopeLabel,
+        sensor: selectedSensor,
+        message: 'Nilai prediksi tidak tersedia pada rentang grafik yang dipilih.'
+      });
+      return;
+    }
+
+    const predMean = predSum / predCount;
+    const offset = parseFloat((predMean - obsMean).toFixed(4));
+
+    if (Math.abs(offset) < 1e-4) {
+      setFitResult({
+        success: true,
+        scopeLabel,
+        sensor: selectedSensor,
+        sourceLabel,
+        obsMean,
+        predMean,
+        offset: 0,
+        pointCount: obsCount,
+        message: 'Nilai muka laut rerata pengamatan sudah sesuai dengan prediksi (selisih ≈ 0 m).'
+      });
+      return;
+    }
+
+    const tShiftMs = (typeof timeOffset === 'number' ? timeOffset : 0) * 3600000;
+    const newMods = [
+      ...modifiers,
+      {
+        startMs: rangeStartMs - tShiftMs,
+        endMs: rangeEndMs - tShiftMs,
+        sensor: selectedSensor,
+        offset,
+        scale: 1
+      }
+    ];
+    setModifiers(newMods);
+    runAnalysis(
+      rawData,
+      selectedSensor,
+      verticalOffset,
+      timeOffset,
+      newMods,
+      isDeTiding,
+      combinationSettings,
+      interpolationSettings,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      predSeries
+    );
+    setFitResult({
+      success: true,
+      scopeLabel,
+      sensor: selectedSensor,
+      sourceLabel,
+      obsMean,
+      predMean,
+      offset,
+      pointCount: obsCount
+    });
   };
   
   // Zoom / Ephemeral Interaction States
@@ -6616,7 +7250,7 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
         >
           {contextMenu && (
             <div 
-              className="fixed z-[9999] bg-[#f8fafc] rounded-xl shadow-2xl border border-slate-200 py-1.5 w-[210px] text-[12px] overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+              className="fixed z-[9999] bg-[#f8fafc] rounded-xl shadow-2xl border border-slate-200 py-1.5 w-[236px] text-[12px] overflow-hidden animate-in fade-in zoom-in-95 duration-150"
               style={{ top: contextMenu.y, left: contextMenu.x }}
               onClick={(e) => e.stopPropagation()}
             >
@@ -6676,6 +7310,21 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
                 }}
               >
                 <span>Hitung Muka Laut Rerata</span>
+              </button>
+              <button 
+                className="w-full text-left px-4 py-2 font-semibold text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 transition-colors flex items-center justify-between gap-2"
+                onClick={() => {
+                  handleFitToPrediction();
+                  setContextMenu(null);
+                }}
+              >
+                <span className="flex items-center gap-2">
+                  <TrendingUp size={14} className="text-indigo-600 shrink-0" />
+                  <span>Fitting ke prediksi</span>
+                </span>
+                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/80">
+                  {zoomDomain ? 'Zoom' : 'Semua'}
+                </span>
               </button>
               <button 
                 className="w-full text-left px-4 py-2 font-semibold text-slate-700 hover:bg-slate-100 hover:text-rose-600 transition-colors flex items-center gap-2"
@@ -7159,6 +7808,73 @@ function DashboardView({ records, z0, trend, datums, title, stationId, sessionDb
                                 </div>
                             </>
                         )}
+                    </div>
+                </div>
+            </div>
+        )}
+
+        {/* --- Fitting to Prediction Result Modal --- */}
+        {fitResult && (
+            <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-[100] flex items-center justify-center p-4">
+                <div className="bg-white rounded-3xl w-full max-w-md shadow-2xl overflow-hidden border border-slate-200 animate-in zoom-in-95 duration-200">
+                    <div className="p-5 border-b border-slate-100 flex justify-between items-center bg-slate-50/70">
+                        <h3 className="text-sm font-black text-slate-800 uppercase tracking-tight flex items-center gap-2">
+                            <TrendingUp size={16} className="text-indigo-600" />
+                            <span>Fitting ke Prediksi</span>
+                        </h3>
+                        <button onClick={() => setFitResult(null)} className="text-slate-400 hover:text-rose-500 hover:bg-rose-50 p-2 rounded-xl transition-colors">
+                            <X size={18} />
+                        </button>
+                    </div>
+                    <div className="p-6 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className="px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 font-bold border border-indigo-100">
+                                {fitResult.scopeLabel}
+                            </span>
+                            <span className="font-mono font-bold text-slate-600">{fitResult.sensor}</span>
+                        </div>
+                        {fitResult.success ? (
+                            <>
+                                {fitResult.sourceLabel && (
+                                    <div className="text-[11px] font-semibold text-slate-500">
+                                        Acuan prediksi: <span className="text-slate-700 font-bold">{fitResult.sourceLabel}</span>
+                                    </div>
+                                )}
+                                <div className="grid grid-cols-2 gap-3 bg-slate-50 p-3.5 rounded-2xl border border-slate-100">
+                                    <div>
+                                        <div className="text-[11px] font-bold text-slate-500 uppercase">Rerata Pengamatan</div>
+                                        <div className="text-base font-black text-sky-600 font-mono">{fitResult.obsMean?.toFixed(4)} m</div>
+                                    </div>
+                                    <div>
+                                        <div className="text-[11px] font-bold text-slate-500 uppercase">Rerata Prediksi</div>
+                                        <div className="text-base font-black text-emerald-600 font-mono">{fitResult.predMean?.toFixed(4)} m</div>
+                                    </div>
+                                </div>
+                                <div className="bg-indigo-50/70 border border-indigo-100 rounded-2xl p-4 text-center">
+                                    <div className="text-[11px] font-bold text-indigo-700 uppercase tracking-wider mb-1">
+                                        Offset Diterapkan (Prediksi - Pengamatan)
+                                    </div>
+                                    <div className="text-2xl font-black text-indigo-700 font-mono">
+                                        {(fitResult.offset ?? 0) >= 0 ? `+${(fitResult.offset ?? 0).toFixed(4)}` : (fitResult.offset ?? 0).toFixed(4)} m
+                                    </div>
+                                </div>
+                                {fitResult.message && (
+                                    <p className="text-xs font-medium text-slate-600 text-center">{fitResult.message}</p>
+                                )}
+                            </>
+                        ) : (
+                            <p className="text-sm font-medium text-rose-600 bg-rose-50 border border-rose-100 rounded-2xl p-4">
+                                {fitResult.message}
+                            </p>
+                        )}
+                        <div className="flex justify-end pt-1">
+                            <button
+                                onClick={() => setFitResult(null)}
+                                className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-colors"
+                            >
+                                Jalankan
+                            </button>
+                        </div>
                     </div>
                 </div>
             </div>
