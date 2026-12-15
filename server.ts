@@ -273,28 +273,20 @@ function isWaterLevelColumnMeta(row: any): boolean {
   return isStandardWaterCol || isNumericCol;
 }
 
-function sanitizeRowsForGeneralOutliers(rows: any[], waterCols: string[]): any[] {
-  if (!Array.isArray(rows) || rows.length === 0 || waterCols.length === 0) return rows;
-  const cleaned: any[] = [];
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i];
-    if (!row || typeof row !== 'object') continue;
-    let hasAnyValidVal = false;
-    const nextRow: any = { ...row };
-    for (let c = 0; c < waterCols.length; c++) {
-      const col = waterCols[c];
-      if (!(col in nextRow)) continue;
-      if (isGeneralOutlierValue(nextRow[col])) {
-        nextRow[col] = null;
-      } else {
-        hasAnyValidVal = true;
-      }
-    }
-    if (hasAnyValidVal) {
-      cleaned.push(nextRow);
+function sanitizeRowForGeneralOutliersInPlace(row: any, waterCols: string[]): boolean {
+  if (!row || typeof row !== 'object') return false;
+  if (waterCols.length === 0) return true;
+  let hasAnyValidVal = false;
+  for (let c = 0; c < waterCols.length; c++) {
+    const col = waterCols[c];
+    if (!(col in row)) continue;
+    if (isGeneralOutlierValue(row[col])) {
+      row[col] = null;
+    } else {
+      hasAnyValidVal = true;
     }
   }
-  return cleaned;
+  return hasAnyValidVal;
 }
 
   // API POST route to fetch data from dynamic connection with auto-repair support
@@ -366,7 +358,7 @@ function sanitizeRowsForGeneralOutliers(rows: any[], waterCols: string[]): any[]
       }
     }
 
-    let connection;
+    let connection: mysql.Connection | undefined;
     try {
       connection = await mysql.createConnection({
         host: cfg.host,
@@ -427,7 +419,7 @@ function sanitizeRowsForGeneralOutliers(rows: any[], waterCols: string[]): any[]
         query = `SELECT * FROM \`${safeTable}\` WHERE recID BETWEEN ? AND ?${intervalClause} ORDER BY recID ASC`;
       }
 
-      const executeMainQuery = async () => {
+      const prepareMainQuery = async () => {
         let effectiveQuery = query;
         let effectiveParams = [...params];
         let activeWaterCols: string[] = [];
@@ -501,27 +493,138 @@ function sanitizeRowsForGeneralOutliers(rows: any[], waterCols: string[]): any[]
           }
         }
 
-        const [rawRows]: any = await connection!.query(effectiveQuery, effectiveParams);
-        let processedRows = !hasCustomOverride && isMainTimeSeriesTable ? deduplicateRowsByMinute(rawRows) : rawRows;
+        return { effectiveQuery, effectiveParams, activeWaterCols };
+      };
 
-        if (shouldExcludeGeneralOutliers && Array.isArray(processedRows) && processedRows.length > 0) {
-          const colsToSanitize = activeWaterCols.length > 0
-            ? activeWaterCols
-            : Object.keys(processedRows[0]).filter(k => {
-                const kl = k.toLowerCase();
-                return !NON_WATER_LEVEL_QUERY_COLS.has(kl) && !kl.startsWith('ercd');
-              });
-          processedRows = sanitizeRowsForGeneralOutliers(processedRows, colsToSanitize);
-        }
+      const streamMainQuery = async (extraMeta?: { autoRepaired?: boolean; repairNotice?: string; repairDetails?: any }) => {
+        const { effectiveQuery, effectiveParams, activeWaterCols } = await prepareMainQuery();
+        const shouldDeduplicate = !hasCustomOverride && isMainTimeSeriesTable;
 
-        return processedRows;
+        await new Promise<void>((resolve, reject) => {
+          const rawConn = (connection as any).connection;
+          const queryObj = rawConn.query(effectiveQuery, effectiveParams);
+          const rowStream = queryObj.stream({ highWaterMark: 256 });
+
+          let headersStarted = false;
+          let emittedAny = false;
+          let lastMinuteKey = '';
+          let inferredWaterCols: string[] | null = activeWaterCols.length > 0 ? activeWaterCols : null;
+          let batchParts: string[] = [];
+          let settled = false;
+          let aborted = false;
+
+          const cleanup = () => {
+            res.off('close', onClientClose);
+          };
+
+          const onClientClose = () => {
+            if (settled) return;
+            aborted = true;
+            settled = true;
+            cleanup();
+            try { rowStream.destroy(); } catch {}
+            resolve();
+          };
+          res.on('close', onClientClose);
+
+          const ensureHeadersStarted = () => {
+            if (headersStarted) return;
+            headersStarted = true;
+            res.status(200);
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.write('{"success":true,"data":[');
+          };
+
+          const flushBatch = () => {
+            if (batchParts.length === 0) return true;
+            ensureHeadersStarted();
+            const chunkStr = batchParts.join('');
+            batchParts.length = 0;
+            return res.write(chunkStr);
+          };
+
+          rowStream.on('data', (row: any) => {
+            if (aborted || settled) return;
+            if (!row || typeof row !== 'object') return;
+
+            if (shouldDeduplicate) {
+              const tsRaw = row.TimeStamp ?? row.Timestamp;
+              if (tsRaw) {
+                const minuteKey = String(tsRaw).slice(0, 16);
+                if (minuteKey === lastMinuteKey) return;
+                lastMinuteKey = minuteKey;
+              }
+            }
+
+            if (shouldExcludeGeneralOutliers) {
+              if (!inferredWaterCols) {
+                inferredWaterCols = Object.keys(row).filter(k => {
+                  const kl = k.toLowerCase();
+                  return !NON_WATER_LEVEL_QUERY_COLS.has(kl) && !kl.startsWith('ercd');
+                });
+              }
+              if (!sanitizeRowForGeneralOutliersInPlace(row, inferredWaterCols)) {
+                return;
+              }
+            }
+
+            batchParts.push((emittedAny ? ',' : '') + JSON.stringify(row));
+            emittedAny = true;
+
+            if (batchParts.length >= 512) {
+              const canContinue = flushBatch();
+              if (!canContinue && !aborted) {
+                rowStream.pause();
+                res.once('drain', () => {
+                  if (!aborted && !settled) {
+                    rowStream.resume();
+                  }
+                });
+              }
+            }
+          });
+
+          rowStream.on('end', () => {
+            if (aborted || settled) return;
+            settled = true;
+            cleanup();
+            ensureHeadersStarted();
+            flushBatch();
+            let tail = ']';
+            if (extraMeta) {
+              if (extraMeta.autoRepaired !== undefined) {
+                tail += `,"autoRepaired":${JSON.stringify(extraMeta.autoRepaired)}`;
+              }
+              if (extraMeta.repairNotice !== undefined) {
+                tail += `,"repairNotice":${JSON.stringify(extraMeta.repairNotice)}`;
+              }
+              if (extraMeta.repairDetails !== undefined) {
+                tail += `,"repairDetails":${JSON.stringify(extraMeta.repairDetails)}`;
+              }
+            }
+            tail += '}';
+            res.end(tail, () => resolve());
+          });
+
+          rowStream.on('error', (streamErr: any) => {
+            if (aborted || settled) return;
+            settled = true;
+            cleanup();
+            if (headersStarted) {
+              console.error('[DB Connect] Stream error after headers sent:', streamErr?.message || streamErr);
+              try { res.destroy(streamErr); } catch {}
+              resolve();
+            } else {
+              reject(streamErr);
+            }
+          });
+        });
       };
 
       console.log(`[DB Connect] Menjalankan query (${safeTable})`);
-      
+
       try {
-        const rows = await executeMainQuery();
-        res.json({ success: true, data: rows });
+        await streamMainQuery();
       } catch (queryErr: any) {
         if (queryErr?.isColumnValidationError) {
           return res.status(400).json({ success: false, error: queryErr.message });
@@ -539,24 +642,24 @@ function sanitizeRowsForGeneralOutliers(rows: any[], waterCols: string[]): any[]
             const [repairRows]: any = await connection.query(`REPAIR TABLE \`${safeTable}\` EXTENDED`);
             console.log(`[Auto-Repair] Hasil REPAIR TABLE ${safeTable}:`, repairRows);
 
-            // Coba query ulang setelah perbaikan
-            const retryRows = await executeMainQuery();
-            return res.json({
-              success: true,
-              data: retryRows,
+            await streamMainQuery({
               autoRepaired: true,
               repairNotice: `Tabel '${safeTable}' sebelumnya corrupt (marked as crashed), tetapi telah otomatis diperbaiki menggunakan 'REPAIR TABLE \`${safeTable}\` EXTENDED' dan data berhasil ditarik!`,
               repairDetails: repairRows
             });
+            return;
           } catch (repairErr: any) {
             console.error(`[Auto-Repair] Gagal memperbaiki tabel '${safeTable}' secara otomatis:`, repairErr);
-            return res.json({
-              success: false,
-              error: `Tabel '${safeTable}' ditandai crash/rusak: ${queryErr.message}. Upaya auto-repair gagal (${repairErr.message}). Gunakan tombol 'Perbaiki Tabel' di bawah atau jalankan 'REPAIR TABLE ${safeTable} EXTENDED;' di MySQL.`,
-              isCrashedTable: true,
-              tableToRepair: safeTable,
-              code: queryErr.code
-            });
+            if (!res.headersSent) {
+              return res.json({
+                success: false,
+                error: `Tabel '${safeTable}' ditandai crash/rusak: ${queryErr.message}. Upaya auto-repair gagal (${repairErr.message}). Gunakan tombol 'Perbaiki Tabel' di bawah atau jalankan 'REPAIR TABLE ${safeTable} EXTENDED;' di MySQL.`,
+                isCrashedTable: true,
+                tableToRepair: safeTable,
+                code: queryErr.code
+              });
+            }
+            return;
           }
         }
 
@@ -573,18 +676,22 @@ function sanitizeRowsForGeneralOutliers(rows: any[], waterCols: string[]): any[]
       }
     } catch (error: any) {
       console.warn(`[DB Connect] ${error.code || 'FAIL'}: ${error.message} (${cfg.host}:${cfg.port})`);
-      const errMsg = formatDbErrorMessage(error, cfg.host, cfg.port);
-      const isCrashed = (error.message || '').toLowerCase().includes('marked as crashed') || error.errno === 145 || error.errno === 1194;
-      res.json({ 
-        success: false, 
-        error: errMsg, 
-        code: error.code,
-        isCrashedTable: isCrashed,
-        tableToRepair: safeTable
-      });
+      if (!res.headersSent) {
+        const errMsg = formatDbErrorMessage(error, cfg.host, cfg.port);
+        const isCrashed = (error.message || '').toLowerCase().includes('marked as crashed') || error.errno === 145 || error.errno === 1194;
+        res.json({ 
+          success: false, 
+          error: errMsg, 
+          code: error.code,
+          isCrashedTable: isCrashed,
+          tableToRepair: safeTable
+        });
+      }
     } finally {
       if (connection) {
-        await connection.end();
+        try {
+          await connection.end();
+        } catch {}
       }
     }
   });

@@ -182,9 +182,21 @@ export default function TsunamiAnalysisView({ records, selectedSensor, available
     }
   };
 
-  // Tsunami Detection Algorithm (FFT High-Pass / Band-Pass)
+  // Tsunami Detection Algorithm (FFT High-Pass / Band-Pass with Typed Arrays & Overlap-Save Chunking)
   const detection = useMemo(() => {
-    if (!records || records.length === 0) return { detected: false, maxWave: 0, start: null, end: null, data: [] };
+    const emptyResult = {
+      detected: false,
+      maxWave: 0,
+      start: null as number | null,
+      end: null as number | null,
+      count: 0,
+      times: new Float64Array(0),
+      raws: new Float64Array(0),
+      smootheds: new Float64Array(0),
+      signals: new Float64Array(0)
+    };
+
+    if (!records || records.length === 0) return emptyResult;
 
     const toMs = (ts: any) => {
       if (ts instanceof Date) return ts.getTime();
@@ -193,325 +205,408 @@ export default function TsunamiAnalysisView({ records, selectedSensor, available
       return isNaN(parsed) ? 0 : parsed;
     };
 
-    const tsData = records.map((r: any) => {
+    // Pass 1: count valid timestamps to allocate compact typed arrays once
+    let validLen = 0;
+    for (let i = 0; i < records.length; i++) {
+      if (toMs(records[i].timestamp) > 0) validLen++;
+    }
+    if (validLen === 0) return emptyResult;
+
+    const times = new Float64Array(validLen);
+    const raws = new Float64Array(validLen);
+    const smootheds = new Float64Array(validLen);
+    const signals = new Float64Array(validLen);
+
+    let writeIdx = 0;
+    for (let i = 0; i < records.length; i++) {
+      const r = records[i];
       const timeMs = toMs(r.timestamp);
-      const v = (r.allSamples && r.allSamples[selectedSensor] !== undefined) ? r.allSamples[selectedSensor] : (!isNaN(r.filtered) ? r.filtered : r.raw);
-      return { timestamp: timeMs, val: v };
-    }).filter((d: any) => d.timestamp > 0);
-
-    if (tsData.length === 0) return { detected: false, maxWave: 0, start: null, end: null, data: [] };
-
-    // 1. Calculate median dt (time step in seconds)
-    let dts = [];
-    for(let i = 1; i < tsData.length; i++) {
-        dts.push((tsData[i].timestamp - tsData[i-1].timestamp) / 1000);
+      if (timeMs <= 0) continue;
+      const v = (r.allSamples && r.allSamples[selectedSensor] !== undefined)
+        ? r.allSamples[selectedSensor]
+        : (!isNaN(r.filtered) ? r.filtered : r.raw);
+      times[writeIdx] = timeMs;
+      raws[writeIdx] = (typeof v === 'number' && Number.isFinite(v)) ? v : NaN;
+      writeIdx++;
     }
-    dts.sort((a,b) => a - b);
-    let dt = dts[Math.floor(dts.length / 2)] || 60; 
 
-    // Handle missing data (NaN) by linear interpolation for FFT
-    let y = new Float64Array(tsData.length);
-    let lastValid = 0;
-    for (let i = 0; i < tsData.length; i++) {
-        if (!isNaN(tsData[i].val) && tsData[i].val !== null) {
-            lastValid = tsData[i].val;
-            break;
+    // 1. Calculate median dt (time step in seconds) using bounded sampling
+    const dtSampleStep = validLen > 20000 ? Math.ceil(validLen / 20000) : 1;
+    const dts: number[] = [];
+    for (let i = dtSampleStep; i < validLen; i += dtSampleStep) {
+      const diffSec = (times[i] - times[i - dtSampleStep]) / (1000 * dtSampleStep);
+      if (diffSec > 0 && Number.isFinite(diffSec)) dts.push(diffSec);
+    }
+    dts.sort((a, b) => a - b);
+    const dt = dts.length > 0 ? dts[Math.floor(dts.length / 2)] : 60;
+
+    // 2. Handle missing data (NaN) by O(N) two-pointer linear interpolation for FFT
+    const y = new Float64Array(validLen);
+    let firstValidIdx = -1;
+    for (let i = 0; i < validLen; i++) {
+      if (!Number.isNaN(raws[i])) {
+        firstValidIdx = i;
+        break;
+      }
+    }
+
+    if (firstValidIdx === -1) {
+      for (let i = 0; i < validLen; i++) {
+        smootheds[i] = NaN;
+        signals[i] = NaN;
+      }
+      return { ...emptyResult, count: validLen, times, raws, smootheds, signals };
+    }
+
+    let lastValidIdx = firstValidIdx;
+    for (let i = 0; i < firstValidIdx; i++) {
+      y[i] = raws[firstValidIdx];
+    }
+
+    let ptr = firstValidIdx;
+    while (ptr < validLen) {
+      if (!Number.isNaN(raws[ptr])) {
+        y[ptr] = raws[ptr];
+        lastValidIdx = ptr;
+        ptr++;
+      } else {
+        const gapStart = ptr;
+        let nextValidIdx = ptr + 1;
+        while (nextValidIdx < validLen && Number.isNaN(raws[nextValidIdx])) {
+          nextValidIdx++;
         }
-    }
-
-    for (let i = 0; i < tsData.length; i++) {
-        if (!isNaN(tsData[i].val) && tsData[i].val !== null) {
-            y[i] = tsData[i].val;
-            lastValid = y[i];
+        const leftVal = raws[lastValidIdx];
+        if (nextValidIdx >= validLen) {
+          for (let j = gapStart; j < validLen; j++) {
+            y[j] = leftVal;
+          }
+          break;
         } else {
-            let nextValid = lastValid;
-            let nextIdx = i;
-            for(let j = i + 1; j < tsData.length; j++){
-               if (!isNaN(tsData[j].val) && tsData[j].val !== null) {
-                   nextValid = tsData[j].val;
-                   nextIdx = j;
-                   break;
-               }
-            }
-            if (nextIdx === i) y[i] = lastValid;
-            else {
-               let frac = 1 / (nextIdx - i + 1);
-               y[i] = lastValid + (nextValid - lastValid) * frac;
-               lastValid = y[i];
-            }
+          const rightVal = raws[nextValidIdx];
+          const span = nextValidIdx - lastValidIdx;
+          for (let j = gapStart; j < nextValidIdx; j++) {
+            y[j] = leftVal + (rightVal - leftVal) * ((j - lastValidIdx) / span);
+          }
+          ptr = nextValidIdx;
         }
+      }
     }
 
-    // Nearest power of 2 for FFT
-    let n = 1;
-    while(n < y.length) n <<= 1;
-
-    let real = new Float64Array(n);
-    let imag = new Float64Array(n);
-
-    // Detrend/demean before FFT
+    // Global demean before FFT
     let sumY = 0;
-    for(let i = 0; i < y.length; i++) sumY += y[i];
-    let meanY = sumY / y.length;
+    for (let i = 0; i < validLen; i++) sumY += y[i];
+    const meanY = sumY / validLen;
 
-    for(let i = 0; i < y.length; i++){
-        real[i] = y[i] - meanY;
-    }
-
-    // Radix-2 FFT implementation
+    // Radix-2 FFT / IFFT helpers reusing buffers across chunks
     const fft = (real: Float64Array, imag: Float64Array) => {
-        const n = real.length;
-        if (n <= 1) return;
-        let j = 0;
-        for (let i = 0; i < n - 1; i++) {
-            if (i < j) {
-                let temp = real[i]; real[i] = real[j]; real[j] = temp;
-                temp = imag[i]; imag[i] = imag[j]; imag[j] = temp;
-            }
-            let m = n >> 1;
-            while (m <= j) { j -= m; m >>= 1; }
-            j += m;
+      const n = real.length;
+      if (n <= 1) return;
+      let j = 0;
+      for (let i = 0; i < n - 1; i++) {
+        if (i < j) {
+          let temp = real[i]; real[i] = real[j]; real[j] = temp;
+          temp = imag[i]; imag[i] = imag[j]; imag[j] = temp;
         }
-        for (let size = 2; size <= n; size <<= 1) {
-            let halfSize = size >> 1;
-            let angle = -2 * Math.PI / size;
-            let wReal = Math.cos(angle);
-            let wImag = Math.sin(angle);
-            for (let i = 0; i < n; i += size) {
-                let uReal = 1;
-                let uImag = 0;
-                for (let j = 0; j < halfSize; j++) {
-                    let k = i + j;
-                    let l = k + halfSize;
-                    let tx = uReal * real[l] - uImag * imag[l];
-                    let ty = uReal * imag[l] + uImag * real[l];
-                    real[l] = real[k] - tx;
-                    imag[l] = imag[k] - ty;
-                    real[k] += tx;
-                    imag[k] += ty;
-                    let tempReal = uReal * wReal - uImag * wImag;
-                    uImag = uReal * wImag + uImag * wReal;
-                    uReal = tempReal;
-                }
-            }
+        let m = n >> 1;
+        while (m <= j) { j -= m; m >>= 1; }
+        j += m;
+      }
+      for (let size = 2; size <= n; size <<= 1) {
+        const halfSize = size >> 1;
+        const angle = -2 * Math.PI / size;
+        const wReal = Math.cos(angle);
+        const wImag = Math.sin(angle);
+        for (let i = 0; i < n; i += size) {
+          let uReal = 1;
+          let uImag = 0;
+          for (let kOff = 0; kOff < halfSize; kOff++) {
+            const k = i + kOff;
+            const l = k + halfSize;
+            const tx = uReal * real[l] - uImag * imag[l];
+            const ty = uReal * imag[l] + uImag * real[l];
+            real[l] = real[k] - tx;
+            imag[l] = imag[k] - ty;
+            real[k] += tx;
+            imag[k] += ty;
+            const tempReal = uReal * wReal - uImag * wImag;
+            uImag = uReal * wImag + uImag * wReal;
+            uReal = tempReal;
+          }
         }
+      }
     };
 
-    fft(real, imag);
+    const ifft = (real: Float64Array, imag: Float64Array) => {
+      const n = real.length;
+      for (let i = 0; i < n; i++) imag[i] = -imag[i];
+      fft(real, imag);
+      for (let i = 0; i < n; i++) {
+        real[i] /= n;
+        imag[i] = -imag[i] / n;
+      }
+    };
 
     // Band-pass filter frequencies:
     // f_min = 0.00008 Hz (Period ~3.5 hours, filters astronomical tides)
     // f_max = min(0.00833 Hz, Nyquist) (Period down to 2 minutes, filters short wind waves)
-    const f_min = 0.00008; 
+    const f_min = 0.00008;
     const nyquist = 1 / (2 * Math.max(dt, 1));
-    const f_max = Math.min(0.00833, nyquist); 
+    const f_max = Math.min(0.00833, nyquist);
 
-    for(let k = 0; k <= n / 2; k++) {
-        let freq = k / (n * dt);
+    const MAX_CHUNK_FFT_N = 131072; // ~3 months of 1-minute data per FFT block (2MB buffers)
+    const OVERLAP = 2048;
+
+    let fftLen = 1;
+    const targetLen = Math.min(validLen, MAX_CHUNK_FFT_N);
+    while (fftLen < targetLen) fftLen <<= 1;
+
+    const real = new Float64Array(fftLen);
+    const imag = new Float64Array(fftLen);
+
+    const applyBandPassToChunk = (nLen: number) => {
+      fft(real, imag);
+      for (let k = 0; k <= nLen / 2; k++) {
+        const freq = k / (nLen * dt);
         if (freq < f_min || freq > f_max) {
-             real[k] = 0; imag[k] = 0;
-             if (k > 0) {
-                 real[n - k] = 0; imag[n - k] = 0;
-             }
+          real[k] = 0; imag[k] = 0;
+          if (k > 0) {
+            real[nLen - k] = 0; imag[nLen - k] = 0;
+          }
         }
-    }
-
-    // Inverse FFT implementation
-    const ifft = (real: Float64Array, imag: Float64Array) => {
-        const n = real.length;
-        for (let i = 0; i < n; i++) imag[i] = -imag[i];
-        fft(real, imag);
-        for (let i = 0; i < n; i++) {
-            real[i] /= n;
-            imag[i] = -imag[i] / n;
-        }
+      }
+      ifft(real, imag);
     };
 
-    ifft(real, imag);
+    if (validLen <= MAX_CHUNK_FFT_N) {
+      for (let i = 0; i < validLen; i++) real[i] = y[i] - meanY;
+      applyBandPassToChunk(fftLen);
+      for (let i = 0; i < validLen; i++) {
+        if (Number.isNaN(raws[i])) {
+          smootheds[i] = NaN;
+          signals[i] = NaN;
+        } else {
+          const sig = real[i];
+          signals[i] = sig;
+          smootheds[i] = raws[i] - sig;
+        }
+      }
+    } else {
+      const step = Math.max(1, fftLen - 2 * OVERLAP);
+      for (let outStart = 0; outStart < validLen; outStart += step) {
+        const outEnd = Math.min(validLen, outStart + step);
+        const winStart = Math.max(0, outStart - OVERLAP);
+        const winEnd = Math.min(validLen, outStart + step + OVERLAP);
+        const copyLen = Math.min(fftLen, winEnd - winStart);
 
-    const THRESHOLD = 0.05; // 5 cm anomalous amplitude threshold
-    let results = [];
-
-    // Populate results with raw, smoothed (predicted), and tsunami anomaly signal
-    for (let i = 0; i < tsData.length; i++) {
-        const current = tsData[i];
-        let signal = real[i];
-        
-        if (isNaN(current.val) || current.val === null) {
-            results.push({ timeMs: current.timestamp, raw: null, smoothed: null, tsunamiSignal: null });
-            continue;
+        real.fill(0);
+        imag.fill(0);
+        for (let i = 0; i < copyLen; i++) {
+          real[i] = y[winStart + i] - meanY;
         }
 
-        results.push({
-            timeMs: current.timestamp,
-            raw: current.val,
-            smoothed: current.val - signal, // Astronomical tidal signal
-            tsunamiSignal: signal
-        });
+        applyBandPassToChunk(fftLen);
+
+        for (let idx = outStart; idx < outEnd; idx++) {
+          const sig = real[idx - winStart];
+          if (Number.isNaN(raws[idx])) {
+            smootheds[idx] = NaN;
+            signals[idx] = NaN;
+          } else {
+            signals[idx] = sig;
+            smootheds[idx] = raws[idx] - sig;
+          }
+        }
+      }
     }
 
+    const THRESHOLD = 0.05; // 5 cm anomalous amplitude threshold
+
     // Determine candidate search window for tsunami anomaly:
-    const dataStartMs = tsData[0].timestamp;
-    const dataEndMs = tsData[tsData.length - 1].timestamp;
+    const dataStartMs = times[0];
+    const dataEndMs = times[validLen - 1];
     const isEventInDataset = bmkgData && bmkgData.timeMs && (bmkgData.timeMs >= dataStartMs - (48 * 3600 * 1000)) && (bmkgData.timeMs <= dataEndMs);
 
     let initialSignificantIdx = -1;
     let initialMaxAbs = 0;
 
     if (isEventInDataset && bmkgData) {
-        // Search window starting from event time (minus 15 min buffer) up to 48 hours post-event
-        const eventWindowStart = Math.max(dataStartMs, bmkgData.timeMs - (15 * 60 * 1000));
-        const eventWindowEnd = Math.min(dataEndMs, bmkgData.timeMs + (48 * 3600 * 1000));
+      const eventWindowStart = Math.max(dataStartMs, bmkgData.timeMs - (15 * 60 * 1000));
+      const eventWindowEnd = Math.min(dataEndMs, bmkgData.timeMs + (48 * 3600 * 1000));
 
-        for (let i = 0; i < results.length; i++) {
-            const r = results[i];
-            if (r.tsunamiSignal === null || isNaN(r.tsunamiSignal)) continue;
-            if (r.timeMs >= eventWindowStart && r.timeMs <= eventWindowEnd) {
-                const absSig = Math.abs(r.tsunamiSignal);
-                if (absSig > initialMaxAbs) {
-                    initialMaxAbs = absSig;
-                    initialSignificantIdx = i;
-                }
-            }
+      for (let i = 0; i < validLen; i++) {
+        const sig = signals[i];
+        if (Number.isNaN(sig)) continue;
+        const t = times[i];
+        if (t >= eventWindowStart && t <= eventWindowEnd) {
+          const absSig = Math.abs(sig);
+          if (absSig > initialMaxAbs) {
+            initialMaxAbs = absSig;
+            initialSignificantIdx = i;
+          }
         }
+      }
     }
 
     // If no event matched or if maximum anomaly in event window is below threshold,
-    // scan the ENTIRE dataset for any significant tsunami wave packet!
+    // scan the ENTIRE dataset for any significant tsunami wave packet
     if (initialMaxAbs < THRESHOLD) {
-        for (let i = 0; i < results.length; i++) {
-            const r = results[i];
-            if (r.tsunamiSignal === null || isNaN(r.tsunamiSignal)) continue;
-            const absSig = Math.abs(r.tsunamiSignal);
-            if (absSig > initialMaxAbs) {
-                initialMaxAbs = absSig;
-                initialSignificantIdx = i;
-            }
+      for (let i = 0; i < validLen; i++) {
+        const sig = signals[i];
+        if (Number.isNaN(sig)) continue;
+        const absSig = Math.abs(sig);
+        if (absSig > initialMaxAbs) {
+          initialMaxAbs = absSig;
+          initialSignificantIdx = i;
         }
+      }
     }
 
-    let detected = initialMaxAbs >= THRESHOLD && initialSignificantIdx !== -1;
+    const detected = initialMaxAbs >= THRESHOLD && initialSignificantIdx !== -1;
     let startTime: number | null = null;
     let endTime: number | null = null;
     let maxWave = 0;
 
     if (detected && initialSignificantIdx !== -1) {
-        const peakIdx = initialSignificantIdx;
-        const searchBoundStart = (isEventInDataset && bmkgData) 
-            ? Math.max(results[0].timeMs, bmkgData.timeMs - (20 * 60 * 1000))
-            : results[0].timeMs;
-        const GAP_THRESHOLD_MS = 2.5 * 3600 * 1000; // 2.5 hours quiet gap
+      const peakIdx = initialSignificantIdx;
+      const searchBoundStart = (isEventInDataset && bmkgData)
+        ? Math.max(times[0], bmkgData.timeMs - (20 * 60 * 1000))
+        : times[0];
+      const GAP_THRESHOLD_MS = 2.5 * 3600 * 1000;
 
-        // 1. Trace backwards from peak to find the first arrival (onset) of tsunami wave packet
-        let startIdx = peakIdx;
-        for (let i = peakIdx; i >= 0; i--) {
-            if (results[i].tsunamiSignal === null) continue;
-            if (results[i].timeMs < searchBoundStart) break;
-
-            const absSig = Math.abs(results[i].tsunamiSignal!);
-            if (absSig >= THRESHOLD) {
-                startIdx = i;
-            } else {
-                if (results[startIdx].timeMs - results[i].timeMs > GAP_THRESHOLD_MS) {
-                    break;
-                }
-            }
+      let startIdx = peakIdx;
+      for (let i = peakIdx; i >= 0; i--) {
+        const sig = signals[i];
+        if (Number.isNaN(sig)) continue;
+        if (times[i] < searchBoundStart) break;
+        if (Math.abs(sig) >= THRESHOLD) {
+          startIdx = i;
+        } else if (times[startIdx] - times[i] > GAP_THRESHOLD_MS) {
+          break;
         }
+      }
 
-        // 2. Refine start time to zero-crossing leading into the wave arrival
-        let refinedStartIdx = startIdx;
-        for (let i = startIdx; i >= Math.max(0, startIdx - 20); i--) {
-            if (results[i].tsunamiSignal === null) continue;
-            if (results[i].timeMs < searchBoundStart) break;
-            if (Math.abs(results[i].tsunamiSignal!) < 0.015 || (i < startIdx && Math.sign(results[i].tsunamiSignal!) !== Math.sign(results[i+1].tsunamiSignal!))) {
-                refinedStartIdx = i;
-                break;
-            }
+      let refinedStartIdx = startIdx;
+      const minStartRefine = Math.max(0, startIdx - 20);
+      for (let i = startIdx; i >= minStartRefine; i--) {
+        const sig = signals[i];
+        if (Number.isNaN(sig)) continue;
+        if (times[i] < searchBoundStart) break;
+        if (Math.abs(sig) < 0.015 || (i < startIdx && Math.sign(sig) !== Math.sign(signals[i + 1]))) {
+          refinedStartIdx = i;
+          break;
         }
-        startTime = results[refinedStartIdx].timeMs;
+      }
+      startTime = times[refinedStartIdx];
 
-        // 3. Trace forwards from peak to find end of anomalous wave packet
-        let endIdx = peakIdx;
-        for (let i = peakIdx; i < results.length; i++) {
-            if (results[i].tsunamiSignal === null) continue;
-            const absSig = Math.abs(results[i].tsunamiSignal!);
-            if (absSig >= THRESHOLD) {
-                endIdx = i;
-            } else {
-                if (results[i].timeMs - results[endIdx].timeMs > GAP_THRESHOLD_MS) {
-                    break;
-                }
-            }
+      let endIdx = peakIdx;
+      for (let i = peakIdx; i < validLen; i++) {
+        const sig = signals[i];
+        if (Number.isNaN(sig)) continue;
+        if (Math.abs(sig) >= THRESHOLD) {
+          endIdx = i;
+        } else if (times[i] - times[endIdx] > GAP_THRESHOLD_MS) {
+          break;
         }
+      }
 
-        // Allow tsunami coda up to 12 hours after start time
-        const MAX_CODA_DURATION_MS = 12 * 3600 * 1000;
-        let calculatedEndTime = results[endIdx].timeMs;
-        if (calculatedEndTime - startTime > MAX_CODA_DURATION_MS) {
-            calculatedEndTime = startTime + MAX_CODA_DURATION_MS;
+      const MAX_CODA_DURATION_MS = 12 * 3600 * 1000;
+      let calculatedEndTime = times[endIdx];
+      if (calculatedEndTime - startTime > MAX_CODA_DURATION_MS) {
+        calculatedEndTime = startTime + MAX_CODA_DURATION_MS;
+      }
+      endTime = calculatedEndTime;
+
+      let maxZeroToPeak = 0;
+      for (let i = 0; i < validLen; i++) {
+        const sig = signals[i];
+        if (!Number.isNaN(sig) && times[i] >= startTime && times[i] <= endTime!) {
+          if (sig > maxZeroToPeak) maxZeroToPeak = sig;
         }
-        endTime = calculatedEndTime;
-
-        // 4. Maximum zero-to-peak amplitude within [startTime, endTime]
-        let maxZeroToPeak = 0;
-        for (let i = 0; i < results.length; i++) {
-            const r = results[i];
-            if (r.tsunamiSignal !== null && r.timeMs >= startTime && r.timeMs <= endTime!) {
-                if (r.tsunamiSignal > maxZeroToPeak) {
-                    maxZeroToPeak = r.tsunamiSignal;
-                }
-            }
-        }
-
-        if (maxZeroToPeak <= 0) {
-            maxZeroToPeak = initialMaxAbs;
-        }
-
-        maxWave = maxZeroToPeak;
+      }
+      if (maxZeroToPeak <= 0) maxZeroToPeak = initialMaxAbs;
+      maxWave = maxZeroToPeak;
     }
 
     return {
-        detected: detected && maxWave >= THRESHOLD,
-        maxWave: (detected && maxWave >= THRESHOLD) ? maxWave : 0, 
-        start: (detected && maxWave >= THRESHOLD) ? startTime : null,
-        end: (detected && maxWave >= THRESHOLD) ? endTime : null,
-        data: results
+      detected: detected && maxWave >= THRESHOLD,
+      maxWave: (detected && maxWave >= THRESHOLD) ? maxWave : 0,
+      start: (detected && maxWave >= THRESHOLD) ? startTime : null,
+      end: (detected && maxWave >= THRESHOLD) ? endTime : null,
+      count: validLen,
+      times,
+      raws,
+      smootheds,
+      signals
     };
   }, [records, selectedSensor, bmkgData]);
 
   const displayData = useMemo(() => {
-    let data = detection.data;
+    const n = detection.count;
+    if (!n) return [];
+
+    const { times, raws, smootheds, signals } = detection;
+    let startIdx = 0;
+    let endIdx = n - 1;
+
     if (zoomDomain) {
-      data = data.filter((d: any) => d.timeMs >= zoomDomain.start && d.timeMs <= zoomDomain.end);
+      let lo = 0, hi = n - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (times[mid] < zoomDomain.start) lo = mid + 1;
+        else hi = mid - 1;
+      }
+      startIdx = lo;
+
+      lo = startIdx; hi = n - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (times[mid] <= zoomDomain.end) lo = mid + 1;
+        else hi = mid - 1;
+      }
+      endIdx = hi;
     }
-    // sub-sample to prevent freezing
-    if (data.length > 2000) {
-      const step = Math.ceil(data.length / 2000);
-      data = data.filter((_: any, i: number) => i % step === 0);
+
+    const span = endIdx - startIdx + 1;
+    if (span <= 0) return [];
+
+    const step = span > 2000 ? Math.ceil(span / 2000) : 1;
+    const sampled: Array<{ timeMs: number; raw: number | null; smoothed: number | null; tsunamiSignal: number | null }> = [];
+    for (let i = startIdx; i <= endIdx; i += step) {
+      const rv = raws[i];
+      const sv = smootheds[i];
+      const tv = signals[i];
+      sampled.push({
+        timeMs: times[i],
+        raw: Number.isNaN(rv) ? null : rv,
+        smoothed: Number.isNaN(sv) ? null : sv,
+        tsunamiSignal: Number.isNaN(tv) ? null : tv
+      });
     }
-    return data;
-  }, [detection.data, zoomDomain]);
+    return sampled;
+  }, [detection, zoomDomain]);
 
   const brushData = useMemo(() => {
-    if (!detection.data.length) return [];
-    const step = Math.max(1, Math.ceil(detection.data.length / 1000));
-    return detection.data.filter((_: any, i: number) => i % step === 0);
-  }, [detection.data]);
-
-  const triggerDownload = (content: string, filename: string, mimeType: string) => {
-    const blob = new Blob([content], { type: mimeType });
-    try {
-      download(blob, filename, mimeType);
-    } catch {
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+    const n = detection.count;
+    if (!n) return [];
+    const { times } = detection;
+    const step = Math.max(1, Math.ceil(n / 1000));
+    const sampled: Array<{ timeMs: number }> = [];
+    for (let i = 0; i < n; i += step) {
+      sampled.push({ timeMs: times[i] });
     }
+    return sampled;
+  }, [detection]);
+
+  const triggerDownload = (content: string | Blob, filename: string, mimeType: string) => {
+    const blob = content instanceof Blob ? content : new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleDownloadPNG = () => {
@@ -525,22 +620,30 @@ export default function TsunamiAnalysisView({ records, selectedSensor, available
   };
 
   const handleDownloadCSV = () => {
-      if (!detection.data || detection.data.length === 0) return;
-      
-      let csvContent = "Tanggal,Waktu (UTC),Tsunami Anomaly (m)\n";
-      
-      detection.data.forEach((d: any) => {
-          const dateObj = new Date(d.timeMs);
+      if (!detection.count) return;
+      const { count, times, signals } = detection;
+      const blobParts: string[] = ["Tanggal,Waktu (UTC),Tsunami Anomaly (m)\n"];
+      let linesChunk: string[] = [];
+
+      for (let i = 0; i < count; i++) {
+          const dateObj = new Date(times[i]);
           const dateStr = formatUTC(dateObj, 'dd/MM/yyyy');
           const timeStr = formatUTC(dateObj, 'HH:mm:ss');
-          const valStr = (d.tsunamiSignal !== null && d.tsunamiSignal !== undefined && !isNaN(d.tsunamiSignal))
-              ? d.tsunamiSignal.toFixed(4)
-              : '';
-          csvContent += `${dateStr},${timeStr},${valStr}\n`;
-      });
-      
+          const sig = signals[i];
+          const valStr = Number.isFinite(sig) ? sig.toFixed(4) : '';
+          linesChunk.push(`${dateStr},${timeStr},${valStr}\n`);
+          if (linesChunk.length >= 4000) {
+              blobParts.push(linesChunk.join(''));
+              linesChunk = [];
+          }
+      }
+      if (linesChunk.length > 0) {
+          blobParts.push(linesChunk.join(''));
+      }
+
+      const blob = new Blob(blobParts, { type: 'text/csv;charset=utf-8;' });
       const safeName = (stationName || 'station').replace(/[^a-zA-Z0-9_-]/g, '_');
-      triggerDownload(csvContent, `tsunami_anomaly_${safeName}.csv`, 'text/csv;charset=utf-8;');
+      triggerDownload(blob, `tsunami_anomaly_${safeName}.csv`, 'text/csv;charset=utf-8;');
   };
 
   const handleDownloadTXT = () => {

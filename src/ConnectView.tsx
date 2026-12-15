@@ -700,7 +700,9 @@ export default function ConnectView({
           }
 
           mappedData[i] = newRow;
+          data.data[i] = null;
         }
+        data.data = null;
 
         if (!isSorted) {
           mappedData.sort((a: any, b: any) => {
