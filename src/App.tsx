@@ -198,36 +198,25 @@ const getChartPlotBounds = (container: HTMLElement | null) => {
 };
 
 const formatUTC = (date: Date, fmt: string) => {
-  const ms = date.getTime();
-  if (isNaN(ms)) return "Invalid Date";
+  if (isNaN(date.getTime())) return "Invalid Date";
+  // Always use UTC components to avoid timezone interference
   const y = date.getUTCFullYear();
-  const monthIdx = date.getUTCMonth();
-  const monthNum = monthIdx + 1;
-  const dayNum = date.getUTCDate();
-  const hours = date.getUTCHours();
-  const minutes = date.getUTCMinutes();
-  const seconds = date.getUTCSeconds();
-
-  const MM = monthNum < 10 ? '0' + monthNum : String(monthNum);
-  const dd = dayNum < 10 ? '0' + dayNum : String(dayNum);
-  const HH = hours < 10 ? '0' + hours : String(hours);
-  const mm = minutes < 10 ? '0' + minutes : String(minutes);
-  const ss = seconds < 10 ? '0' + seconds : String(seconds);
-
-  if (fmt === 'HH:mm') return `${HH}:${mm}`;
-  if (fmt === 'dd/MM/yyyy') return `${dd}/${MM}/${y}`;
-  if (fmt === 'dd/MM/yyyy HH:mm:ss') return `${dd}/${MM}/${y} ${HH}:${mm}:${ss}`;
-  if (fmt === 'yyyy-MM-dd HH:mm:ss') return `${y}-${MM}-${dd} ${HH}:${mm}:${ss}`;
-  if (fmt === 'yyyyMMdd') return `${y}${MM}${dd}`;
-  if (fmt === 'ddMMyy') return `${dd}${MM}${String(y).slice(-2)}`;
-  if (fmt === 'dd MMM yyyy HH:mm:ss') return `${dd} ${MONTH_NAMES_SHORT[monthIdx] || MM} ${y} ${HH}:${mm}:${ss}`;
-
   const yyyy = String(y);
-  const yy = yyyy.slice(-2);
+  const yy = String(y).slice(-2);
+  const monthNum = date.getUTCMonth() + 1;
+  const MM = String(monthNum).padStart(2, '0');
   const M = String(monthNum);
-  const MMM = MONTH_NAMES_SHORT[monthIdx] || MM;
+  const MMM = MONTH_NAMES_SHORT[date.getUTCMonth()] || MM;
+  const dayNum = date.getUTCDate();
+  const dd = String(dayNum).padStart(2, '0');
   const d = String(dayNum);
+  const hours = date.getUTCHours();
+  const HH = String(hours).padStart(2, '0');
   const H = String(hours);
+  const minutes = date.getUTCMinutes();
+  const mm = String(minutes).padStart(2, '0');
+  const seconds = date.getUTCSeconds();
+  const ss = String(seconds).padStart(2, '0');
 
   return fmt
     .replace(/yyyy/g, yyyy)
@@ -868,9 +857,9 @@ const gaussianSolve = (A: number[][], b: number[]) => {
   return x;
 };
 
-const solveLeastSquares = (t: ArrayLike<number>, y: ArrayLike<number>, comps: string[], rowCount?: number) => {
+const solveLeastSquares = (t: number[], y: number[], comps: string[]) => {
   // Solve y = Z0 + sum(Ai cos(wi t) + Bi sin(wi t))
-  const numRows = rowCount ?? t.length;
+  const numRows = t.length;
   const numComps = comps.length;
   const numParams = 1 + 2 * numComps;
 
@@ -878,10 +867,7 @@ const solveLeastSquares = (t: ArrayLike<number>, y: ArrayLike<number>, comps: st
   const A = new Float64Array(numParams * numParams);
   const b = new Float64Array(numParams);
 
-  const f_list = new Float64Array(numComps);
-  for (let j = 0; j < numComps; j++) {
-    f_list[j] = 2 * Math.PI * HARMONIC_FREQS[comps[j]].f;
-  }
+  const f_list = new Float64Array(comps.map(c => 2 * Math.PI * HARMONIC_FREQS[c].f));
   const rowVals = new Float64Array(numParams);
 
   for (let i = 0; i < numRows; i++) {
@@ -911,10 +897,10 @@ const solveLeastSquares = (t: ArrayLike<number>, y: ArrayLike<number>, comps: st
     }
   }
 
-  // Convert back to 2D array for gaussianSolve (minimal overhead since numParams is small)
-  const A2D: number[][] = new Array(numParams);
+  // Convert back to 2D array for gaussianSolve (minimal overhead since n is small)
+  const A2D: number[][] = [];
   for (let i = 0; i < numParams; i++) {
-    A2D[i] = Array.from(A.subarray(i * numParams, (i + 1) * numParams));
+    A2D.push(Array.from(A.slice(i * numParams, (i + 1) * numParams)));
   }
   const bArr = Array.from(b);
 
@@ -923,12 +909,18 @@ const solveLeastSquares = (t: ArrayLike<number>, y: ArrayLike<number>, comps: st
     A2D[r][r] += 0.0001 * numRows;
   }
 
-  return gaussianSolve(A2D, bArr);
+  const x = gaussianSolve(A2D, bArr);
+  return x;
 };
 
-interface PriorityTypedSegmentResult {
-  timeMs: Float64Array;
-  values: Float64Array;
+interface PrioritySegmentSample {
+  index: number;
+  timeMs: number;
+  value: number;
+}
+
+interface PrioritySegmentResult {
+  samples: PrioritySegmentSample[];
   didPrioritize: boolean;
   startMs: number;
   endMs: number;
@@ -937,15 +929,10 @@ interface PriorityTypedSegmentResult {
   yearMeans: Map<number, number>;
 }
 
-const selectPriorityContinuousTyped = (
-  timeMsArr: Float64Array,
-  valArr: Float64Array,
-  totalCount: number
-): PriorityTypedSegmentResult => {
-  if (totalCount <= 0) {
+const selectPriorityContinuousData = (samples: PrioritySegmentSample[]): PrioritySegmentResult => {
+  if (!samples.length) {
     return {
-      timeMs: new Float64Array(0),
-      values: new Float64Array(0),
+      samples: [],
       didPrioritize: false,
       startMs: 0,
       endMs: 0,
@@ -956,9 +943,9 @@ const selectPriorityContinuousTyped = (
   }
 
   const diffs: number[] = [];
-  const stepLimit = Math.min(totalCount - 1, 500);
+  const stepLimit = Math.min(samples.length - 1, 500);
   for (let i = 0; i < stepLimit; i++) {
-    const d = timeMsArr[i + 1] - timeMsArr[i];
+    const d = samples[i + 1].timeMs - samples[i].timeMs;
     if (d > 0) diffs.push(d);
   }
   let medianDtMs = 3600000;
@@ -971,19 +958,18 @@ const selectPriorityContinuousTyped = (
 
   const yearStats = new Map<number, { sum: number; count: number; minMs: number; maxMs: number }>();
   let totalSum = 0;
-  for (let i = 0; i < totalCount; i++) {
-    const tMs = timeMsArr[i];
-    const val = valArr[i];
-    totalSum += val;
-    const yr = new Date(tMs).getUTCFullYear();
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    totalSum += s.value;
+    const yr = new Date(s.timeMs).getUTCFullYear();
     const st = yearStats.get(yr);
     if (!st) {
-      yearStats.set(yr, { sum: val, count: 1, minMs: tMs, maxMs: tMs });
+      yearStats.set(yr, { sum: s.value, count: 1, minMs: s.timeMs, maxMs: s.timeMs });
     } else {
-      st.sum += val;
+      st.sum += s.value;
       st.count++;
-      if (tMs < st.minMs) st.minMs = tMs;
-      if (tMs > st.maxMs) st.maxMs = tMs;
+      if (s.timeMs < st.minMs) st.minMs = s.timeMs;
+      if (s.timeMs > st.maxMs) st.maxMs = s.timeMs;
     }
   }
 
@@ -1012,20 +998,22 @@ const selectPriorityContinuousTyped = (
   });
   const hasExtremeAnnualMslDiff = qualifiedYearMeans.size >= 2 && (maxAnnualMean - minAnnualMean) > 0.5;
 
-  const segments: { startIdx: number; endIdx: number }[] = [];
-  let segStart = 0;
+  const segments: PrioritySegmentSample[][] = [];
+  let currentSeg: PrioritySegmentSample[] = [samples[0]];
   let lastQualYr: number | null = (() => {
-    const y0 = new Date(timeMsArr[0]).getUTCFullYear();
+    const y0 = new Date(samples[0].timeMs).getUTCFullYear();
     return qualifiedYearMeans.has(y0) ? y0 : null;
   })();
   let maxGapHours = 0;
 
-  for (let i = 1; i < totalCount; i++) {
-    const gapMs = timeMsArr[i] - timeMsArr[i - 1];
+  for (let i = 1; i < samples.length; i++) {
+    const prev = samples[i - 1];
+    const curr = samples[i];
+    const gapMs = curr.timeMs - prev.timeMs;
     const gapHours = gapMs / 3600000;
     if (gapHours > maxGapHours) maxGapHours = gapHours;
 
-    const currYr = new Date(timeMsArr[i]).getUTCFullYear();
+    const currYr = new Date(curr.timeMs).getUTCFullYear();
     let splitByAnnualJump = false;
     if (hasExtremeAnnualMslDiff && qualifiedYearMeans.has(currYr)) {
       if (lastQualYr !== null && currYr !== lastQualYr) {
@@ -1036,20 +1024,22 @@ const selectPriorityContinuousTyped = (
     }
 
     if (gapMs > gapThresholdMs || splitByAnnualJump) {
-      segments.push({ startIdx: segStart, endIdx: i });
-      segStart = i;
+      segments.push(currentSeg);
+      currentSeg = [curr];
+    } else {
+      currentSeg.push(curr);
     }
   }
-  segments.push({ startIdx: segStart, endIdx: totalCount });
+  if (currentSeg.length > 0) segments.push(currentSeg);
 
-  const totalStartMs = timeMsArr[0];
-  const totalEndMs = timeMsArr[totalCount - 1];
+  const totalStartMs = samples[0].timeMs;
+  const totalEndMs = samples[samples.length - 1].timeMs;
   const totalSpanHours = (totalEndMs - totalStartMs) / 3600000;
 
   let activeSpanHours = 0;
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
-    activeSpanHours += (timeMsArr[seg.endIdx - 1] - timeMsArr[seg.startIdx]) / 3600000;
+    activeSpanHours += (seg[seg.length - 1].timeMs - seg[0].timeMs) / 3600000;
   }
   const coverageRatio = totalSpanHours > 0 ? activeSpanHours / totalSpanHours : 1;
   const isLongDiscontinuous =
@@ -1059,27 +1049,24 @@ const selectPriorityContinuousTyped = (
 
   if (!isLongDiscontinuous && !hasExtremeAnnualMslDiff) {
     return {
-      timeMs: timeMsArr.subarray(0, totalCount),
-      values: valArr.subarray(0, totalCount),
+      samples,
       didPrioritize: false,
       startMs: totalStartMs,
       endMs: totalEndMs,
       durationHours: totalSpanHours,
-      mean: totalSum / totalCount,
+      mean: totalSum / samples.length,
       yearMeans: allYearMeans
     };
   }
 
   const segStats = segments.map((seg) => ({
-    startIdx: seg.startIdx,
-    endIdx: seg.endIdx,
-    len: seg.endIdx - seg.startIdx,
-    startMs: timeMsArr[seg.startIdx],
-    endMs: timeMsArr[seg.endIdx - 1],
-    durHours: (timeMsArr[seg.endIdx - 1] - timeMsArr[seg.startIdx]) / 3600000
+    seg,
+    startMs: seg[0].timeMs,
+    endMs: seg[seg.length - 1].timeMs,
+    durHours: (seg[seg.length - 1].timeMs - seg[0].timeMs) / 3600000
   }));
 
-  const eligible = segStats.filter(s => s.durHours >= 14 * 24 && s.len >= 12);
+  const eligible = segStats.filter(s => s.durHours >= 14 * 24 && s.seg.length >= 12);
   let chosen = segStats[segStats.length - 1];
 
   if (eligible.length > 0) {
@@ -1095,7 +1082,7 @@ const selectPriorityContinuousTyped = (
     let best = segStats[0];
     for (let i = 1; i < segStats.length; i++) {
       const cand = segStats[i];
-      if (cand.durHours > best.durHours * 1.1 || (cand.durHours >= best.durHours * 0.9 && cand.len >= best.len)) {
+      if (cand.durHours > best.durHours * 1.1 || (cand.durHours >= best.durHours * 0.9 && cand.seg.length >= best.seg.length)) {
         best = cand;
       }
     }
@@ -1103,16 +1090,15 @@ const selectPriorityContinuousTyped = (
   }
 
   let chosenSum = 0;
-  for (let i = chosen.startIdx; i < chosen.endIdx; i++) chosenSum += valArr[i];
+  for (let i = 0; i < chosen.seg.length; i++) chosenSum += chosen.seg[i].value;
 
   return {
-    timeMs: timeMsArr.subarray(chosen.startIdx, chosen.endIdx),
-    values: valArr.subarray(chosen.startIdx, chosen.endIdx),
-    didPrioritize: chosen.len < totalCount,
+    samples: chosen.seg,
+    didPrioritize: chosen.seg.length < samples.length,
     startMs: chosen.startMs,
     endMs: chosen.endMs,
     durationHours: chosen.durHours,
-    mean: chosenSum / chosen.len,
+    mean: chosenSum / chosen.seg.length,
     yearMeans: allYearMeans
   };
 };
@@ -1257,9 +1243,9 @@ export default function App() {
   const [isDeTiding, setIsDeTiding] = useState(true);
   const [isFullAnalysisRun, setIsFullAnalysisRun] = useState(false);
 
-  const validCacheRef = useRef<Record<string, Float64Array>>({});
+  const validCacheRef = useRef<Record<string, TideRecord[]>>({});
   const validCache = validCacheRef.current;
-  const setValidCache = (data: Record<string, Float64Array> | ((prev: Record<string, Float64Array>) => Record<string, Float64Array>)) => {
+  const setValidCache = (data: Record<string, TideRecord[]> | ((prev: Record<string, TideRecord[]>) => Record<string, TideRecord[]>)) => {
     validCacheRef.current = typeof data === 'function' ? data(validCacheRef.current) : data;
     forceUpdate();
   };
@@ -1346,106 +1332,8 @@ export default function App() {
 
   // --- CORE ANALYTICS ENGINE (Client-side) ---
 
-  const interpolateStreamValues = (
-      settings: typeof interpolationSettings,
-      recordsRef: TideRecord[],
-      baseVals: Float64Array
-  ): Float64Array => {
-      const n = recordsRef.length;
-      const out = new Float64Array(baseVals);
-      if (!settings.enabled || n === 0) return out;
-
-      let stepMs = 60000;
-      if (n > 1) {
-          const diffs: number[] = [];
-          const sampleLimit = Math.min(n - 1, 200);
-          for (let idx = 0; idx < sampleLimit; idx++) {
-              const d = recordsRef[idx + 1].timestamp.getTime() - recordsRef[idx].timestamp.getTime();
-              if (d > 0) diffs.push(d);
-          }
-          if (diffs.length > 0) {
-              diffs.sort((a, b) => a - b);
-              stepMs = diffs[Math.floor(diffs.length / 2)];
-          }
-      }
-      const stepMins = stepMs / 60000;
-      const baseTimeMs = recordsRef[0].timestamp.getTime();
-
-      let i = 0;
-      while (i < n) {
-          if (Number.isFinite(out[i])) {
-              i++;
-              continue;
-          }
-          const startGap = i;
-          let endGap = i;
-          while (endGap < n && !Number.isFinite(out[endGap])) {
-              endGap++;
-          }
-          const gapLength = endGap - startGap;
-          const actualGapMs = (startGap > 0 && endGap < n)
-              ? (recordsRef[endGap].timestamp.getTime() - recordsRef[startGap - 1].timestamp.getTime() - stepMs)
-              : gapLength * stepMs;
-          const isCompressedGap = (startGap > 0 && endGap < n) && actualGapMs > Math.max(2880 * stepMs, gapLength * stepMs * 4);
-          const gapDurationMins = (startGap > 0 && endGap < n)
-              ? Math.max(gapLength * stepMins, actualGapMs / 60000)
-              : gapLength * stepMins;
-
-          const prevVal = startGap > 0 ? out[startGap - 1] : NaN;
-          const nextVal = endGap < n ? out[endGap] : NaN;
-          const withinGapLimit = !isCompressedGap && (settings.maxGapMinutes <= 0 || gapDurationMins <= settings.maxGapMinutes);
-
-          if (Number.isFinite(prevVal) && Number.isFinite(nextVal) && withinGapLimit) {
-              const xPoints: number[] = [];
-              const yPoints: number[] = [];
-              let ptsBefore = 0;
-              for (let k = startGap - 1; k >= 0 && ptsBefore < 3; k--) {
-                  if (Number.isFinite(out[k])) {
-                      xPoints.unshift((recordsRef[k].timestamp.getTime() - baseTimeMs) / 60000);
-                      yPoints.unshift(out[k]);
-                      ptsBefore++;
-                  } else break;
-              }
-              let ptsAfter = 0;
-              for (let k = endGap; k < n && ptsAfter < 3; k++) {
-                  if (Number.isFinite(out[k])) {
-                      xPoints.push((recordsRef[k].timestamp.getTime() - baseTimeMs) / 60000);
-                      yPoints.push(out[k]);
-                      ptsAfter++;
-                  } else break;
-              }
-
-              const xi: number[] = new Array(gapLength);
-              for (let j = startGap; j < endGap; j++) {
-                  xi[j - startGap] = (recordsRef[j].timestamp.getTime() - baseTimeMs) / 60000;
-              }
-
-              const yi = solveCubicSpline(xPoints, yPoints, xi);
-              let minBound = yPoints[0];
-              let maxBound = yPoints[0];
-              for (let yp = 1; yp < yPoints.length; yp++) {
-                  if (yPoints[yp] < minBound) minBound = yPoints[yp];
-                  if (yPoints[yp] > maxBound) maxBound = yPoints[yp];
-              }
-
-              for (let j = startGap; j < endGap; j++) {
-                  let interp = yi[j - startGap];
-                  if (typeof interp !== 'number' || !Number.isFinite(interp)) {
-                      out[j] = NaN;
-                      continue;
-                  }
-                  if (interp < minBound - 0.5) interp = minBound - 0.5;
-                  if (interp > maxBound + 0.5) interp = maxBound + 0.5;
-                  out[j] = Math.round(interp * 1000) / 1000;
-              }
-          }
-          i = endGap;
-      }
-      return out;
-  };
-
-  const doInterpolation = (settings: typeof interpolationSettings, recordsToInterpolate: any[], mutateInPlace: boolean = false) => {
-      const updated = mutateInPlace ? recordsToInterpolate : recordsToInterpolate.map(r => ({ ...r }));
+  const doInterpolation = (settings: typeof interpolationSettings, recordsToInterpolate: any[]) => {
+      const updated = recordsToInterpolate.map(r => ({ ...r }));
       if (!settings.enabled) {
           for (let i = 0; i < updated.length; i++) {
               updated[i].interpolated = NaN;
@@ -1472,7 +1360,7 @@ export default function App() {
       const stepMins = stepMs / 60000;
       const baseTimeMs = updated[0].timestamp.getTime();
 
-      const interpolatedStream = new Float64Array(updated.length);
+      const interpolatedStream = new Array(updated.length);
       for (let i = 0; i < updated.length; i++) {
           // Fall back to filtered (Valid stream) if combined is missing/non-finite
           const combVal = updated[i].combined;
@@ -1485,7 +1373,7 @@ export default function App() {
 
       let i = 0;
       while (i < updated.length) {
-          if (Number.isFinite(interpolatedStream[i])) {
+          if (typeof interpolatedStream[i] === 'number' && Number.isFinite(interpolatedStream[i])) {
               updated[i].interpolated = interpolatedStream[i];
               i++;
               continue;
@@ -1493,28 +1381,27 @@ export default function App() {
 
           const startGap = i;
           let endGap = i;
-          while (endGap < updated.length && !Number.isFinite(interpolatedStream[endGap])) {
+          while (endGap < updated.length && !(typeof interpolatedStream[endGap] === 'number' && Number.isFinite(interpolatedStream[endGap]))) {
               endGap++;
           }
           const gapLength = endGap - startGap;
-          const actualGapMs = (startGap > 0 && endGap < updated.length)
-              ? (updated[endGap].timestamp.getTime() - updated[startGap - 1].timestamp.getTime() - stepMs)
-              : gapLength * stepMs;
-          const isCompressedGap = (startGap > 0 && endGap < updated.length) && actualGapMs > Math.max(2880 * stepMs, gapLength * stepMs * 4);
           const gapDurationMins = (startGap > 0 && endGap < updated.length)
-              ? Math.max(gapLength * stepMins, actualGapMs / 60000)
+              ? Math.max(
+                  gapLength * stepMins,
+                  (updated[endGap].timestamp.getTime() - updated[startGap - 1].timestamp.getTime() - stepMs) / 60000
+                )
               : gapLength * stepMins;
 
           const prevVal = startGap > 0 ? interpolatedStream[startGap - 1] : NaN;
           const nextVal = endGap < updated.length ? interpolatedStream[endGap] : NaN;
-          const withinGapLimit = !isCompressedGap && (settings.maxGapMinutes <= 0 || gapDurationMins <= settings.maxGapMinutes);
+          const withinGapLimit = settings.maxGapMinutes <= 0 || gapDurationMins <= settings.maxGapMinutes;
 
           if (Number.isFinite(prevVal) && Number.isFinite(nextVal) && withinGapLimit) {
               const xPoints: number[] = [];
               const yPoints: number[] = [];
               let ptsBefore = 0;
               for (let k = startGap - 1; k >= 0 && ptsBefore < 3; k--) {
-                  if (Number.isFinite(interpolatedStream[k])) {
+                  if (typeof interpolatedStream[k] === 'number' && Number.isFinite(interpolatedStream[k])) {
                       xPoints.unshift((updated[k].timestamp.getTime() - baseTimeMs) / 60000);
                       yPoints.unshift(interpolatedStream[k]);
                       ptsBefore++;
@@ -1522,25 +1409,21 @@ export default function App() {
               }
               let ptsAfter = 0;
               for (let k = endGap; k < updated.length && ptsAfter < 3; k++) {
-                  if (Number.isFinite(interpolatedStream[k])) {
+                  if (typeof interpolatedStream[k] === 'number' && Number.isFinite(interpolatedStream[k])) {
                       xPoints.push((updated[k].timestamp.getTime() - baseTimeMs) / 60000);
                       yPoints.push(interpolatedStream[k]);
                       ptsAfter++;
                   } else break;
               }
 
-              const xi: number[] = new Array(gapLength);
+              const xi: number[] = [];
               for (let j = startGap; j < endGap; j++) {
-                  xi[j - startGap] = (updated[j].timestamp.getTime() - baseTimeMs) / 60000;
+                  xi.push((updated[j].timestamp.getTime() - baseTimeMs) / 60000);
               }
 
               const yi = solveCubicSpline(xPoints, yPoints, xi);
-              let minBound = yPoints[0];
-              let maxBound = yPoints[0];
-              for (let yp = 1; yp < yPoints.length; yp++) {
-                  if (yPoints[yp] < minBound) minBound = yPoints[yp];
-                  if (yPoints[yp] > maxBound) maxBound = yPoints[yp];
-              }
+              const minBound = Math.min(...yPoints);
+              const maxBound = Math.max(...yPoints);
 
               for (let j = startGap; j < endGap; j++) {
                   let interp = yi[j - startGap];
@@ -1551,7 +1434,7 @@ export default function App() {
                   if (interp < minBound - 0.5) interp = minBound - 0.5;
                   if (interp > maxBound + 0.5) interp = maxBound + 0.5;
 
-                  interpolatedStream[j] = Math.round(interp * 1000) / 1000;
+                  interpolatedStream[j] = parseFloat(interp.toFixed(3));
                   updated[j].interpolated = interpolatedStream[j];
               }
           } else {
@@ -1747,58 +1630,28 @@ export default function App() {
         if (!dt || isNaN(dt) || dt <= 0) dt = 60000;
 
         const regularized: TideRecord[] = [];
+        let currIdx = 0;
         const startT = processed[0]?.timestamp?.getTime() || 0;
-        const maxGapMinutesSetting = Math.max(interpSettings?.maxGapMinutes || 0, 360);
-        const maxMaterializeSteps = Math.min(2880, Math.max(360, Math.ceil((maxGapMinutesSetting * 60000) / dt)));
+        const endT = processed[processed.length - 1]?.timestamp?.getTime() || 0;
 
-        let lastSnapMs: number | null = null;
-        for (let idx = 0; idx < processed.length; idx++) {
-            const rec = processed[idx];
-            const tRaw = rec.timestamp.getTime();
-            const snapMs = startT + Math.round((tRaw - startT) / dt) * dt;
-
-            if (lastSnapMs !== null) {
-                if (snapMs <= lastSnapMs) {
-                    continue; // deduplicate rows landing in the same dt bin
-                }
-                const gapSteps = Math.round((snapMs - lastSnapMs) / dt) - 1;
-                if (gapSteps > 0) {
-                    if (gapSteps <= maxMaterializeSteps) {
-                        for (let g = 1; g <= gapSteps; g++) {
-                            regularized.push({
-                                timestamp: new Date(lastSnapMs + g * dt),
-                                raw: NaN,
-                                combined: NaN,
-                                filtered: 0,
-                                interpolated: NaN,
-                                isOutlier: false
-                            });
-                        }
-                    } else {
-                        // Insert 2 boundary NaN rows for huge gaps instead of materializing months/years of empty slots
-                        regularized.push({
-                            timestamp: new Date(lastSnapMs + dt),
-                            raw: NaN,
-                            combined: NaN,
-                            filtered: 0,
-                            interpolated: NaN,
-                            isOutlier: false
-                        });
-                        regularized.push({
-                            timestamp: new Date(snapMs - dt),
-                            raw: NaN,
-                            combined: NaN,
-                            filtered: 0,
-                            interpolated: NaN,
-                            isOutlier: false
-                        });
-                    }
-                }
+        for (let t = startT; t <= endT; t += dt) {
+            while (currIdx < processed.length && processed[currIdx].timestamp.getTime() < t - dt / 2) {
+                currIdx++;
             }
-
-            rec.timestamp = new Date(snapMs);
-            regularized.push(rec);
-            lastSnapMs = snapMs;
+            if (currIdx < processed.length && Math.abs(processed[currIdx].timestamp.getTime() - t) <= dt / 2) {
+                const rec = processed[currIdx];
+                rec.timestamp = new Date(t);
+                regularized.push(rec);
+            } else {
+                regularized.push({
+                    timestamp: new Date(t),
+                    raw: NaN,
+                    combined: NaN,
+                    filtered: 0,
+                    interpolated: NaN,
+                    isOutlier: false
+                });
+            }
         }
         processed = regularized;
         if (processed.length === 0) {
@@ -1951,18 +1804,14 @@ export default function App() {
                     await yieldTick();
                 }
 
-                const rawTimes = new Float64Array(nRaw);
-                const rawVals = new Float64Array(nRaw);
-                let rawPtr = 0;
+                const rawPrioritySamples: PrioritySegmentSample[] = [];
                 for (let i = 0; i < processed.length; i++) {
                     const v = processed[i].raw;
                     if (!isNaN(v)) {
-                        rawTimes[rawPtr] = processed[i].timestamp.getTime();
-                        rawVals[rawPtr] = v;
-                        rawPtr++;
+                        rawPrioritySamples.push({ index: i, timeMs: processed[i].timestamp.getTime(), value: v });
                     }
                 }
-                const rawPriority = selectPriorityContinuousTyped(rawTimes, rawVals, rawPtr);
+                const rawPriority = selectPriorityContinuousData(rawPrioritySamples);
                 const predDurationHours = rawPriority.didPrioritize && rawPriority.durationHours > 0 ? rawPriority.durationHours : durationHoursCheck;
                 const predIsInsufficient = predDurationHours < 14 * 24;
                 const predBaseMean = rawPriority.didPrioritize ? rawPriority.mean : meanRaw;
@@ -1973,17 +1822,15 @@ export default function App() {
                 let predSlope = roughSlope;
                 if (rawPriority.didPrioritize) {
                     roughZ0 = predBaseMean;
-                    const pLen = rawPriority.values.length;
-                    if (!predIsInsufficient && pLen > 0) {
+                    if (!predIsInsufficient && rawPriority.samples.length > 0) {
                         let sX = 0, sY = 0, sXY = 0, sX2 = 0;
-                        const pTimes = rawPriority.timeMs;
-                        const pVals = rawPriority.values;
+                        const pLen = rawPriority.samples.length;
                         for (let i = 0; i < pLen; i++) {
-                            const dH = ((pTimes[i] - baseTimeRef) / 3600000) - predMidH;
-                            const val = pVals[i];
+                            const s = rawPriority.samples[i];
+                            const dH = ((s.timeMs - baseTimeRef) / 3600000) - predMidH;
                             sX += dH;
-                            sY += val;
-                            sXY += dH * val;
+                            sY += s.value;
+                            sXY += dH * s.value;
                             sX2 += dH * dH;
                         }
                         const pDenom = pLen * sX2 - sX * sX;
@@ -2011,27 +1858,23 @@ export default function App() {
                      }
                      if (canAdd) autoOutlierComps.push(c);
                 });
-                const activeTimesForFit = rawPriority.didPrioritize ? rawPriority.timeMs : rawTimes.subarray(0, rawPtr);
-                const activeValsForFit = rawPriority.didPrioritize ? rawPriority.values : rawVals.subarray(0, rawPtr);
-                const activeFitLen = activeValsForFit.length;
-                const maxRoughComps = Math.max(1, Math.floor((activeFitLen - 3) / 4));
+                const activeSamplesForFit = rawPriority.didPrioritize ? rawPriority.samples : rawPrioritySamples;
+                const maxRoughComps = Math.max(1, Math.floor((activeSamplesForFit.length - 3) / 4));
                 const roughCompsToFit = autoOutlierComps.filter(c => HARMONIC_FREQS[c] !== undefined).slice(0, maxRoughComps);
 
-                if (!predIsInsufficient && activeFitLen >= 12) {
-                    const roughStep = activeFitLen > 12000 ? Math.ceil(activeFitLen / 12000) : 1;
-                    const fitCount = Math.ceil(activeFitLen / roughStep);
-                    const t_hours_rough = new Float64Array(fitCount);
-                    const y_raw_detrended = new Float64Array(fitCount);
-                    let fPtr = 0;
-                    for (let i = 0; i < activeFitLen; i += roughStep) {
-                        const tH = (activeTimesForFit[i] - baseTimeRef) / 3600000;
-                        t_hours_rough[fPtr] = tH;
+                if (!predIsInsufficient && activeSamplesForFit.length >= 12) {
+                    const roughStep = activeSamplesForFit.length > 12000 ? Math.ceil(activeSamplesForFit.length / 12000) : 1;
+                    const t_hours_rough: number[] = [];
+                    const y_raw_detrended: number[] = [];
+                    for (let i = 0; i < activeSamplesForFit.length; i += roughStep) {
+                        const s = activeSamplesForFit[i];
+                        const tH = (s.timeMs - baseTimeRef) / 3600000;
+                        t_hours_rough.push(tH);
                         const dH = rawPriority.didPrioritize ? (tH - predMidH) : tH;
-                        y_raw_detrended[fPtr] = activeValsForFit[i] - predSlope * dH;
-                        fPtr++;
+                        y_raw_detrended.push(s.value - predSlope * dH);
                     }
 
-                    roughSolution = solveLeastSquares(t_hours_rough, y_raw_detrended, roughCompsToFit, fPtr);
+                    roughSolution = solveLeastSquares(t_hours_rough, y_raw_detrended, roughCompsToFit);
                     roughZ0 = Number.isFinite(roughSolution[0]) ? roughSolution[0] : predBaseMean;
                     let roughHatAmpSum = 0;
                     for (let i = 0; i < roughCompsToFit.length; i++) {
@@ -2252,16 +2095,12 @@ export default function App() {
             }
         }
 
-        // Store only the compact Float64Array Valid stream in our cache
-        const filteredArr = new Float64Array(processed.length);
-        for (let i = 0; i < processed.length; i++) {
-             filteredArr[i] = processed[i].filtered;
-        }
-        const updatedCache: Record<string, Float64Array> = { ...validCache, [currentSensor]: filteredArr };
+        // Store the final Valid data in our cache
+        const updatedCache = { ...validCache, [currentSensor]: processed };
         setValidCache(updatedCache);
 
         if (!forceFullAnalysis) {
-             const finalProcessed = interpSettings.enabled ? doInterpolation(interpSettings, processed, true) : processed;
+             const finalProcessed = interpSettings.enabled ? doInterpolation(interpSettings, processed) : processed;
              setLoadingProgress(100);
              setRecords(finalProcessed);
              return;
@@ -2274,6 +2113,9 @@ export default function App() {
         }
 
         // 4. Final Precise Harmonic Analysis
+        let harmonicBaseArray: any[] = processed;
+        let yField = 'filtered';
+        
         let selType = 'valid';
         let selSensor = currentSensor;
         if (hDataSelection) {
@@ -2284,92 +2126,65 @@ export default function App() {
             }
         }
 
-        const pLen = processed.length;
-        const sensorCachedArr = updatedCache[selSensor];
-        const useSensorCached = Boolean(sensorCachedArr && sensorCachedArr.length === pLen);
-        let baseStream = new Float64Array(pLen);
+        if (selSensor !== currentSensor && updatedCache[selSensor]) {
+            harmonicBaseArray = updatedCache[selSensor];
+        }
 
         if (selType === 'combined') {
-            for (let i = 0; i < pLen; i++) {
-                let val = useSensorCached
-                    ? sensorCachedArr[i]
-                    : (selSensor === currentSensor ? processed[i].filtered : (processed[i].allSamples?.[selSensor] ?? NaN));
-                if (isNaN(val)) {
-                    for (let sIdx = 0; sIdx < combSettings.sourceSensors.length; sIdx++) {
-                        const source = combSettings.sourceSensors[sIdx];
-                        const srcArr = updatedCache[source];
-                        const srcValid = srcArr && srcArr.length === pLen ? srcArr[i] : NaN;
-                        if (!isNaN(srcValid)) {
-                            val = srcValid;
-                            break;
-                        }
-                    }
-                }
-                baseStream[i] = val;
-            }
+            harmonicBaseArray = harmonicBaseArray.map((r, i) => {
+                 let combinedVal = updatedCache[selSensor]?.[i]?.filtered ?? NaN;
+                 if (isNaN(combinedVal)) {
+                     for (const source of combSettings.sourceSensors) {
+                         const srcValid = updatedCache[source]?.[i]?.filtered;
+                         if (srcValid !== undefined && !isNaN(srcValid)) {
+                             combinedVal = srcValid;
+                             break;
+                         }
+                     }
+                 }
+                 return { ...r, combinedTemp: combinedVal };
+            });
+            yField = 'combinedTemp';
         } else if (selType === 'interpolated') {
-            for (let i = 0; i < pLen; i++) {
-                let val = useSensorCached
-                    ? sensorCachedArr[i]
-                    : (selSensor === currentSensor ? processed[i].filtered : (processed[i].allSamples?.[selSensor] ?? NaN));
-                if (combSettings.enabled && isNaN(val)) {
-                    for (let sIdx = 0; sIdx < combSettings.sourceSensors.length; sIdx++) {
-                        const source = combSettings.sourceSensors[sIdx];
-                        const srcArr = updatedCache[source];
-                        const srcValid = srcArr && srcArr.length === pLen ? srcArr[i] : NaN;
-                        if (!isNaN(srcValid)) {
-                            val = srcValid;
-                            break;
-                        }
-                    }
-                }
-                baseStream[i] = val;
+            let baseForInterp = harmonicBaseArray;
+            if (combSettings.enabled) {
+                 baseForInterp = harmonicBaseArray.map((r, i) => {
+                     let combinedVal = updatedCache[selSensor]?.[i]?.filtered ?? NaN;
+                     if (isNaN(combinedVal)) {
+                         for (const source of combSettings.sourceSensors) {
+                             const srcValid = updatedCache[source]?.[i]?.filtered;
+                             if (srcValid !== undefined && !isNaN(srcValid)) {
+                                 combinedVal = srcValid;
+                                 break;
+                             }
+                         }
+                     }
+                     return { ...r, combined: combinedVal }; 
+                 });
             }
-            baseStream = interpolateStreamValues(interpSettings, processed, baseStream);
-        } else {
-            if (useSensorCached) {
-                baseStream.set(sensorCachedArr);
-            } else {
-                for (let i = 0; i < pLen; i++) {
-                    baseStream[i] = selSensor === currentSensor
-                        ? processed[i].filtered
-                        : (processed[i].allSamples?.[selSensor] ?? NaN);
-                }
-            }
+            const interpolatedBase = doInterpolation(interpSettings, baseForInterp);
+            harmonicBaseArray = interpolatedBase;
+            yField = 'interpolated';
         }
 
-        let validFinalCount = 0;
-        for (let i = 0; i < pLen; i++) {
-            if (!isNaN(baseStream[i])) validFinalCount++;
-        }
-        if (validFinalCount === 0) {
+        const validForFinal = harmonicBaseArray.filter(r => !isNaN(r[yField]));
+        if (validForFinal.length === 0) {
             setIsLoading(false);
             isProcessing.current = false;
             return;
         }
 
-        const finalTimes = new Float64Array(validFinalCount);
-        const finalCleanVals = new Float64Array(validFinalCount);
-        let vfPtr = 0;
-        for (let i = 0; i < pLen; i++) {
-            const v = baseStream[i];
-            if (!isNaN(v)) {
-                finalTimes[vfPtr] = processed[i].timestamp.getTime();
-                finalCleanVals[vfPtr] = v;
-                vfPtr++;
-            }
-        }
-
-        const finalPriority = selectPriorityContinuousTyped(finalTimes, finalCleanVals, vfPtr);
-        const activeTimes = finalPriority.didPrioritize ? finalPriority.timeMs : finalTimes;
-        const activeVals = finalPriority.didPrioritize ? finalPriority.values : finalCleanVals;
-        const n = activeVals.length;
+        const finalPrioritySamples: PrioritySegmentSample[] = validForFinal.map((r, idx) => ({
+            index: idx,
+            timeMs: r.timestamp.getTime(),
+            value: r[yField]
+        }));
+        const finalPriority = selectPriorityContinuousData(finalPrioritySamples);
+        const activeFinalSamples = finalPriority.didPrioritize ? finalPriority.samples : finalPrioritySamples;
 
         const baseTime = baseTimeRef; // use the same Jan 1st ref
-        const t_hours = new Float64Array(n);
-        for (let i = 0; i < n; i++) {
-            t_hours[i] = (activeTimes[i] - baseTime) / 3600000;
-        }
+        const t_hours = activeFinalSamples.map(s => (s.timeMs - baseTime) / 3600000);
+        const y_vals = activeFinalSamples.map(s => s.value);
 
         if (finalPriority.didPrioritize && constituentSet === 'AUTO') {
             const segRayleigh = 1.0 / Math.max(1, finalPriority.durationHours);
@@ -2398,11 +2213,12 @@ export default function App() {
         let unifiedSlope = 0;
         let unifiedIntercept = fittedZ0;
         
-        if (!isFinalInsufficient && n > 1) {
+        if (!isFinalInsufficient && t_hours.length > 1) {
+            const n = t_hours.length;
             let sumX = 0, sumY = 0;
             for (let i = 0; i < n; i++) {
                 sumX += t_hours[i];
-                sumY += activeVals[i];
+                sumY += y_vals[i];
             }
             const meanX = sumX / n;
             const meanY = sumY / n;
@@ -2410,10 +2226,10 @@ export default function App() {
             let sumDX2 = 0, sumDXY = 0, sumXY = 0, sumX2 = 0;
             for (let i = 0; i < n; i++) {
                 const dx = t_hours[i] - meanX;
-                const dy = activeVals[i] - meanY;
+                const dy = y_vals[i] - meanY;
                 sumDX2 += dx * dx;
                 sumDXY += dx * dy;
-                sumXY += t_hours[i] * activeVals[i];
+                sumXY += t_hours[i] * y_vals[i];
                 sumX2 += t_hours[i] * t_hours[i];
             }
             if (finalPriority.didPrioritize) {
@@ -2425,17 +2241,8 @@ export default function App() {
                 unifiedIntercept = (sumY - unifiedSlope * sumX) / n;
             }
             
-            // Detrend the data into a single Float64Array
-            const y_detrended = new Float64Array(n);
-            if (finalPriority.didPrioritize) {
-                for (let i = 0; i < n; i++) {
-                    y_detrended[i] = activeVals[i] - unifiedSlope * (t_hours[i] - meanX);
-                }
-            } else {
-                for (let i = 0; i < n; i++) {
-                    y_detrended[i] = activeVals[i] - unifiedSlope * t_hours[i];
-                }
-            }
+            // Detrend the data
+            const y_detrended = y_vals.map((y, i) => y - (unifiedSlope * (finalPriority.didPrioritize ? (t_hours[i] - meanX) : t_hours[i])));
 
             let solution: number[] = [];
             fittedZ0 = finalPriority.didPrioritize ? meanY : meanRaw;
@@ -2444,13 +2251,12 @@ export default function App() {
                 fittedZ0 = unifiedIntercept;
                 let snrPassedCount = 0;
                 
-                const fftRawResults = compsToFit.map((c) => {
+                const fftRawResults = compsToFit.map((c, i) => {
                     let sumCos = 0;
                     let sumSin = 0;
                     const f = HARMONIC_FREQS[c].f;
-                    const w = 2 * Math.PI * f;
                     for (let j = 0; j < n; j++) {
-                        const arg = w * t_hours[j];
+                        const arg = 2 * Math.PI * f * t_hours[j];
                         const zeroMeanY = y_detrended[j] - unifiedIntercept;
                         sumCos += zeroMeanY * Math.cos(arg);
                         sumSin += zeroMeanY * Math.sin(arg);
@@ -2458,35 +2264,33 @@ export default function App() {
                     const a = (2 / n) * sumCos;
                     const b = (2 / n) * sumSin;
                     const amp_ls = Math.sqrt(a * a + b * b);
-                    const phase_ls = Math.atan2(b, a) * (180 / Math.PI);
+                    let phase_ls = Math.atan2(b, a) * (180 / Math.PI);
                     const v0 = getV0(f, astroRef, c);
                     const nodal = getNodalCorrections(astroRef, c);
                     const amp = amp_ls / nodal.f;
                     let phase = (phase_ls + v0 + nodal.u) % 360;
                     if (phase < 0) phase += 360;
                     
-                    return { c, a, b, amp, phase, v0, f, w };
+                    return { c, a, b, amp, phase, v0, f, nodal };
                 });
                 
+                let residualVariance = 0;
                 let sumResSq = 0;
-                const fftLen = fftRawResults.length;
                 for (let i = 0; i < n; i++) {
-                    let fitVal = fittedZ0;
-                    const ti = t_hours[i];
-                    for (let j = 0; j < fftLen; j++) {
-                        const phaseArg = fftRawResults[j].w * ti;
+                    let fitVal = fittedZ0; // fitVal includes fittedZ0
+                    for (let j = 0; j < fftRawResults.length; j++) {
+                        const phaseArg = 2 * Math.PI * fftRawResults[j].f * t_hours[i];
                         fitVal += fftRawResults[j].a * Math.cos(phaseArg) + fftRawResults[j].b * Math.sin(phaseArg);
                     }
-                    const diff = y_detrended[i] - fitVal;
-                    sumResSq += diff * diff;
+                    sumResSq += Math.pow(y_detrended[i] - fitVal, 2);
                 }
-                const residualVariance = sumResSq / Math.max(1, n - fftLen * 2 - 1);
+                residualVariance = sumResSq / Math.max(1, n - fftRawResults.length * 2 - 1);
                 
                 results = fftRawResults.map(res => {
                     let snr = 0;
                     if (residualVariance > 0) {
                         snr = (res.amp * res.amp / 2) / (residualVariance / n);
-                        if (snr >= 2) snrPassedCount++;
+                        if (snr >= 2) snrPassedCount++; // Conventional significance threshold
                     }
                     
                     return {
@@ -2506,55 +2310,31 @@ export default function App() {
                     snrPassed: snrPassedCount
                 }));
             } else {
-                const fitCap = compsToFit.length > 60 ? 35000 : 60000;
-                if (n > fitCap) {
-                    const stride = Math.ceil(n / fitCap);
-                    const capCount = Math.ceil(n / stride);
-                    const tFit = new Float64Array(capCount);
-                    const yFit = new Float64Array(capCount);
-                    let fIdx = 0;
-                    for (let i = 0; i < n; i += stride) {
-                        tFit[fIdx] = t_hours[i];
-                        yFit[fIdx] = y_detrended[i];
-                        fIdx++;
-                    }
-                    solution = solveLeastSquares(tFit, yFit, compsToFit, fIdx);
-                } else {
-                    solution = solveLeastSquares(t_hours, y_detrended, compsToFit, n);
-                }
+                solution = solveLeastSquares(t_hours, y_detrended, compsToFit);
                 fittedZ0 = Number.isFinite(solution[0]) ? solution[0] : (finalPriority.didPrioritize ? meanY : meanRaw);
                 
                 // Calculate residuals for ANOVA/SNR
-                const numComps = compsToFit.length;
-                const wComps = new Float64Array(numComps);
-                const aComps = new Float64Array(numComps);
-                const bComps = new Float64Array(numComps);
-                for (let j = 0; j < numComps; j++) {
-                    wComps[j] = 2 * Math.PI * HARMONIC_FREQS[compsToFit[j]].f;
-                    aComps[j] = solution[1 + 2 * j] || 0;
-                    bComps[j] = solution[1 + 2 * j + 1] || 0;
-                }
-
+                let residualVariance = 0;
                 let sumResSq = 0;
-                for (let i = 0; i < n; i++) {
+                for (let i = 0; i < t_hours.length; i++) {
                     let fitVal = fittedZ0;
-                    const ti = t_hours[i];
-                    for (let j = 0; j < numComps; j++) {
-                        const phaseArg = wComps[j] * ti;
-                        fitVal += aComps[j] * Math.cos(phaseArg) + bComps[j] * Math.sin(phaseArg);
+                    for (let j = 0; j < compsToFit.length; j++) {
+                        const a = solution[1 + 2 * j] || 0;
+                        const b = solution[1 + 2 * j + 1] || 0;
+                        const phaseArg = 2 * Math.PI * HARMONIC_FREQS[compsToFit[j]].f * t_hours[i];
+                        fitVal += a * Math.cos(phaseArg) + b * Math.sin(phaseArg);
                     }
-                    const diff = y_detrended[i] - fitVal;
-                    sumResSq += diff * diff;
+                    sumResSq += Math.pow(y_detrended[i] - fitVal, 2);
                 }
-                const residualVariance = sumResSq / Math.max(1, n - numComps * 2 - 1);
+                residualVariance = sumResSq / Math.max(1, t_hours.length - compsToFit.length * 2 - 1);
                 
                 let snrPassedCount = 0;
                 
                 results = compsToFit.map((c, i) => {
-                    const a = aComps[i];
-                    const b = bComps[i];
+                    const a = solution[1 + 2 * i] || 0;
+                    const b = solution[1 + 2 * i + 1] || 0;
                     const amp_ls = Math.sqrt(a * a + b * b);
-                    const phase_ls = Math.atan2(b, a) * (180 / Math.PI);
+                    let phase_ls = Math.atan2(b, a) * (180 / Math.PI);
                     
                     const freq = HARMONIC_FREQS[c].f;
                     const v0 = getV0(freq, astroRef, c);
@@ -2565,8 +2345,8 @@ export default function App() {
                     
                     let snr = 0;
                     if (residualVariance > 0) {
-                        snr = (amp * amp / 2) / (residualVariance / n);
-                        if (snr >= 2) snrPassedCount++;
+                        snr = (amp * amp / 2) / (residualVariance / t_hours.length);
+                        if (snr >= 2) snrPassedCount++; // Conventional significance threshold
                     }
                     
                     return {
@@ -2575,7 +2355,7 @@ export default function App() {
                       phase,
                       v0,
                       desc: HARMONIC_FREQS[c].d,
-                      freq,
+                      freq: HARMONIC_FREQS[c].f,
                       snr: Number(snr.toFixed(2))
                     };
                 });
@@ -2625,29 +2405,14 @@ export default function App() {
         }
 
         // 5. Linear Trend & Least Squares Analysis with optional De-Tiding
-        let validTrendCount = 0;
-        for (let i = 0; i < processed.length; i++) {
-            const r = processed[i];
-            if (!isNaN(r.filtered) && !r.isOutlier) validTrendCount++;
-        }
-
-        if (validTrendCount > 1) {
+        let validRecords = processed.filter(r => !isNaN(r.filtered) && !r.isOutlier);
+        if (validRecords.length > 1) {
             const t0 = processed[0]?.timestamp?.getTime() || 0;
-            const trendX = new Float64Array(validTrendCount);
-            const trendY = new Float64Array(validTrendCount);
-            let tPtr = 0;
-            for (let i = 0; i < processed.length; i++) {
-                const r = processed[i];
-                if (!isNaN(r.filtered) && !r.isOutlier) {
-                    trendX[tPtr] = (r.timestamp.getTime() - t0) / 3600000;
-                    trendY[tPtr] = r.filtered;
-                    tPtr++;
-                }
-            }
+            const x = validRecords.map(r => (r.timestamp.getTime() - t0) / 3600000);
             
             // 5a. Linear Regression (Standard)
-            const calculateTrend = (dataX: ArrayLike<number>, dataY: ArrayLike<number>, isLinear: boolean = false, lenOverride?: number) => {
-                const n = lenOverride ?? dataX.length;
+            const calculateTrend = (dataX: number[], dataY: number[], isLinear: boolean = false) => {
+                const n = dataX.length;
                 let sumX = 0, sumY = 0, sumXY = 0, sumX2 = 0;
                 for (let i = 0; i < n; i++) {
                     sumX += dataX[i];
@@ -2664,9 +2429,8 @@ export default function App() {
                 
                 // --- Valid MoE Calculation using Monthly Aggregation ---
                 const BIN_SIZE = 24 * 30.4375; // ~1 month in hours
-                const minX = dataX[0];
-                const maxX = dataX[n - 1];
-                const numBins = Math.max(3, Math.ceil((maxX - minX) / BIN_SIZE) + 1);
+                let minX = dataX[0], maxX = dataX[dataX.length - 1];
+                let numBins = Math.max(3, Math.ceil((maxX - minX) / BIN_SIZE) + 1);
                 
                 const binX = new Float64Array(numBins);
                 const binY = new Float64Array(numBins);
@@ -2772,7 +2536,69 @@ export default function App() {
                 return { slope, intercept, rateYear, marginOfError };
             };
 
-            const regTrend = calculateTrend(trendX, trendY, true, validTrendCount);
+            const calculatePolyTrend = (dataX: number[], dataY: number[]): { c0: number, c1: number, c2: number } | undefined => {
+                const n = dataX.length;
+                if (n < 3) return undefined;
+                
+                // Normalization and centering to prevent numerical instability
+                let maxX = dataX[0];
+                let minX = dataX[0];
+                for (let i = 1; i < n; i++) {
+                    if (dataX[i] > maxX) maxX = dataX[i];
+                    if (dataX[i] < minX) minX = dataX[i];
+                }
+                const scaleX = (maxX - minX) > 0 ? (maxX - minX) : 1;
+                const offsetX = minX;
+                
+                let sumX = 0, sumX2 = 0, sumX3 = 0, sumX4 = 0;
+                let sumY = 0, sumXY = 0, sumX2Y = 0;
+
+                for (let i = 0; i < n; i++) {
+                    const vx = (dataX[i] - offsetX) / scaleX;
+                    const vy = dataY[i];
+                    const vx2 = vx * vx;
+                    sumX += vx;
+                    sumX2 += vx2;
+                    sumX3 += vx2 * vx;
+                    sumX4 += vx2 * vx2;
+                    sumY += vy;
+                    sumXY += vx * vy;
+                    sumX2Y += vx2 * vy;
+                }
+
+                const det = n * (sumX2 * sumX4 - sumX3 * sumX3) 
+                          - sumX * (sumX * sumX4 - sumX2 * sumX3) 
+                          + sumX2 * (sumX * sumX3 - sumX2 * sumX2);
+
+                if (Math.abs(det) < 1e-12) return undefined;
+
+                const c0_norm = (sumY * (sumX2 * sumX4 - sumX3 * sumX3) 
+                          - sumX * (sumXY * sumX4 - sumX2Y * sumX3) 
+                          + sumX2 * (sumXY * sumX3 - sumX2Y * sumX2)) / det;
+
+                const c1_norm = (n * (sumXY * sumX4 - sumX2Y * sumX3) 
+                          - sumY * (sumX * sumX4 - sumX2 * sumX3) 
+                          + sumX2 * (sumX * sumX2Y - sumX2 * sumXY)) / det;
+
+                const c2_norm = (n * (sumX2 * sumX2Y - sumX3 * sumXY) 
+                          - sumX * (sumX * sumX2Y - sumX2 * sumXY) 
+                          + sumY * (sumX * sumX3 - sumX2 * sumX2)) / det;
+
+                const s1 = c1_norm / scaleX;
+                const s2 = c2_norm / (scaleX * scaleX);
+
+                const c0 = c0_norm - s1 * offsetX + s2 * offsetX * offsetX;
+                const c1 = s1 - 2 * s2 * offsetX;
+                const c2 = s2;
+
+                return { c0, c1, c2 };
+            };
+
+            // Use unified fit values if valid, otherwise fallback to simple regression
+            const regTrend = !_isInsufficient 
+                ? calculateTrend(x, validRecords.map(r => r.filtered), true)
+                : calculateTrend(x, validRecords.map(r => r.filtered), true);
+            
             const lsqTrend = regTrend;
 
             // 5c. Advanced Trends (STL, Robust STL, SSA) for data >= 2 years
@@ -2790,186 +2616,187 @@ export default function App() {
             }
 
             if (durationHours >= 17520) { // >= 2 years
-                // Accumulate directly into daily bins without allocating a full-length de-tided Float64Array
-                const totalDays = Math.max(1, Math.floor((tEnd - t0) / 86400000) + 1);
-                const daySum = new Float64Array(totalDays);
-                const dayCount = new Int32Array(totalDays);
-                const expectedSamplesPerWindow = Math.max(1, Math.round((2 * 365.25 * 24 * 3600 * 1000) / Math.max(1, dt)));
-
-                const resLen = results.length;
-                const wArr = new Float64Array(resLen);
-                const ampArr = new Float64Array(resLen);
-                const phaseRadArr = new Float64Array(resLen);
-                for (let k = 0; k < resLen; k++) {
-                    wArr[k] = 2 * Math.PI * results[k].freq;
-                    ampArr[k] = results[k].amp;
-                    phaseRadArr[k] = (results[k].v0 - results[k].phase) * (Math.PI / 180);
-                }
-
+                const dt_ms = (tEnd - t0) / (processed.length - 1);
+                const windowSize = Math.max(1, Math.round((2 * 365.25 * 24 * 3600 * 1000) / dt_ms));
+                const halfWindow = Math.floor(windowSize / 2);
+    
+                const yFull = new Float64Array(processed.length);
+                yFull.fill(NaN);
+                
+                const f_list = results.map(r => 2 * Math.PI * r.freq);
                 for (let i = 0; i < processed.length; i++) {
                     const r = processed[i];
                     if (!isNaN(r.filtered) && !r.isOutlier) {
-                        const tMs = r.timestamp.getTime();
-                        let day = Math.floor((tMs - t0) / 86400000);
-                        if (day < 0) day = 0;
-                        else if (day >= totalDays) day = totalDays - 1;
-
-                        let val = r.filtered;
-                        if (useDeTiding && resLen > 0) {
-                            const tiRef = (tMs - baseTimeRef) / 3600000;
+                        if (useDeTiding && results.length > 0) {
+                            const tiRef = (r.timestamp.getTime() - baseTimeRef) / 3600000;
                             let tideSum = 0;
-                            for (let k = 0; k < resLen; k++) {
-                                tideSum += ampArr[k] * Math.cos(wArr[k] * tiRef + phaseRadArr[k]);
+                            for (let k = 0; k < results.length; k++) {
+                                tideSum += results[k].amp * Math.cos(f_list[k] * tiRef + (results[k].v0 - results[k].phase) * (Math.PI / 180));
                             }
-                            val -= tideSum;
+                            yFull[i] = r.filtered - tideSum;
+                        } else {
+                            yFull[i] = r.filtered;
                         }
-                        daySum[day] += val;
-                        dayCount[day]++;
                     }
                 }
-
-                // Original STL Decomposition (2-Year Moving Average over observation-weighted daily bins)
-                const windowDays = 2 * 365;
-                const halfWindowDays = Math.floor(windowDays / 2);
-                const stlDaily = new Float64Array(totalDays);
-                stlDaily.fill(NaN);
-
-                let winObsSum = 0;
-                let winObsCount = 0;
-                for (let d = 0; d < windowDays && d < totalDays; d++) {
-                    winObsSum += daySum[d];
-                    winObsCount += dayCount[d];
-                }
+                
+                // Original STL Decomposition (1-Year Moving Average)
                 const stlTrendX: number[] = [];
                 const stlTrendY: number[] = [];
-                for (let d = halfWindowDays; d < totalDays - halfWindowDays; d++) {
-                    if (winObsCount > expectedSamplesPerWindow * 0.25) {
-                        const val = winObsSum / winObsCount;
-                        stlDaily[d] = val;
-                        stlTrendX.push(d * 24 + 12);
-                        stlTrendY.push(val);
-                    }
-                    const outgoing = d - halfWindowDays;
-                    winObsSum -= daySum[outgoing];
-                    winObsCount -= dayCount[outgoing];
-                    const incoming = outgoing + windowDays;
-                    if (incoming < totalDays) {
-                        winObsSum += daySum[incoming];
-                        winObsCount += dayCount[incoming];
+                let currentSum = 0;
+                let currentCount = 0;
+                
+                for (let i = 0; i < windowSize && i < yFull.length; i++) {
+                    if (!isNaN(yFull[i])) {
+                        currentSum += yFull[i];
+                        currentCount++;
                     }
                 }
+                
+                for (let i = halfWindow; i < yFull.length - halfWindow; i++) {
+                    if (currentCount > (windowSize * 0.25)) { // Output if we have at least 25% of data in the window
+                        const val = currentSum / currentCount;
+                        stlTrendX.push(((processed[i]?.timestamp?.getTime() || 0) - t0) / 3600000);
+                        stlTrendY.push(val);
+                        processed[i].stlTrendVal = val;
+                    }
+                    
+                    const outgoingIdx = i - halfWindow;
+                    if (outgoingIdx >= 0 && !isNaN(yFull[outgoingIdx])) {
+                        currentSum -= yFull[outgoingIdx];
+                        currentCount--;
+                    }
+                    const incomingIdx = outgoingIdx + windowSize;
+                    if (incomingIdx < yFull.length && !isNaN(yFull[incomingIdx])) {
+                        currentSum += yFull[incomingIdx];
+                        currentCount++;
+                    }
+                }
+                
                 if (stlTrendX.length > 2) {
                     stlTrendData = calculateTrend(stlTrendX, stlTrendY);
                 }
-                for (let i = 0; i < processed.length; i++) {
-                    const tH = ((processed[i]?.timestamp?.getTime() || 0) - t0) / 3600000;
-                    const dayIdxFloat = (tH - 12) / 24;
-                    const idx0 = Math.max(0, Math.min(totalDays - 2, Math.floor(dayIdxFloat)));
-                    if (totalDays > 1) {
-                        const v0 = stlDaily[idx0];
-                        const v1 = stlDaily[idx0 + 1];
-                        if (!isNaN(v0) && !isNaN(v1)) {
-                            const frac = Math.max(0, Math.min(1, dayIdxFloat - idx0));
-                            processed[i].stlTrendVal = v0 + (v1 - v0) * frac;
-                        } else if (!isNaN(v0)) {
-                            processed[i].stlTrendVal = v0;
+
+                // Resample yFull to Daily for Robust STL and Iterative SSA
+                const dailyX: number[] = [];
+                const dailyY: number[] = [];
+                let sliceSum = 0;
+                let sliceCount = 0;
+                let curDay = Math.floor(((processed[0]?.timestamp?.getTime() || 0) - t0) / 86400000);
+
+                for(let i=0; i<yFull.length; i++) {
+                    const day = Math.floor(((processed[i]?.timestamp?.getTime() || 0) - t0) / 86400000);
+                    if (!isNaN(yFull[i])) {
+                        if(day === curDay) {
+                            sliceSum += yFull[i];
+                            sliceCount++;
+                        } else {
+                            if(sliceCount > 0) {
+                                dailyY.push(sliceSum / sliceCount);
+                                dailyX.push(curDay * 24 + 12);
+                            } else {
+                                dailyY.push(NaN);
+                                dailyX.push(curDay * 24 + 12);
+                            }
+                            while(curDay < day - 1) {
+                                curDay++;
+                                dailyY.push(NaN);
+                                dailyX.push(curDay * 24 + 12);
+                            }
+                            curDay = day;
+                            sliceSum = yFull[i];
+                            sliceCount = 1;
                         }
-                    } else if (!isNaN(stlDaily[0])) {
-                        processed[i].stlTrendVal = stlDaily[0];
                     }
                 }
-
-                // Daily X / Y typed arrays for Robust STL and Iterative SSA
-                const dailyX = new Float64Array(totalDays);
-                const dailyY = new Float64Array(totalDays);
-                for (let d = 0; d < totalDays; d++) {
-                    dailyX[d] = d * 24 + 12;
-                    dailyY[d] = dayCount[d] > 0 ? daySum[d] / dayCount[d] : NaN;
+                if(sliceCount > 0) {
+                    dailyY.push(sliceSum / sliceCount);
+                    dailyX.push(curDay * 24 + 12);
                 }
 
-                for (let i = 0; i < totalDays; i++) {
-                    if (isNaN(dailyY[i])) {
-                        let left = i - 1; while (left >= 0 && isNaN(dailyY[left])) left--;
-                        let right = i + 1; while (right < totalDays && isNaN(dailyY[right])) right++;
-                        if (left >= 0 && right < totalDays) {
+                for(let i=0; i<dailyY.length; i++) {
+                    if(isNaN(dailyY[i])) {
+                        let left = i-1; while(left>=0 && isNaN(dailyY[left])) left--;
+                        let right = i+1; while(right<dailyY.length && isNaN(dailyY[right])) right++;
+                        if(left>=0 && right<dailyY.length) {
                             dailyY[i] = dailyY[left] + (dailyY[right] - dailyY[left]) * ((i - left) / (right - left));
-                        } else if (left >= 0) dailyY[i] = dailyY[left];
-                        else if (right < totalDays) dailyY[i] = dailyY[right];
+                        } else if(left>=0) dailyY[i] = dailyY[left];
+                        else if(right<dailyY.length) dailyY[i] = dailyY[right];
                         else dailyY[i] = 0;
                     }
                 }
 
                 // Robust STL (2-Year Moving Median)
-                const robustTrendY = new Float64Array(totalDays);
-                for (let i = 0; i < totalDays; i++) {
+                const robustTrendY: number[] = [];
+                const windowDays = 2 * 365;
+                const halfWindowDays = Math.floor(windowDays/2);
+                for(let i=0; i<dailyY.length; i++) {
                     const start = Math.max(0, i - halfWindowDays);
-                    const end = Math.min(totalDays - 1, i + halfWindowDays);
-                    const slice = Array.from(dailyY.subarray(start, end + 1)).filter(v => !isNaN(v)).sort((a, b) => a - b);
-                    robustTrendY[i] = slice.length > 0 ? slice[Math.floor(slice.length / 2)] : 0;
+                    const end = Math.min(dailyY.length - 1, i + halfWindowDays);
+                    const arr = dailyY.slice(start, end + 1).filter(v => !isNaN(v)).sort((a,b)=>a-b);
+                    robustTrendY.push(arr[Math.floor(arr.length/2)]);
                 }
-                if (totalDays > 2) robustStlTrendData = calculateTrend(dailyX, robustTrendY, false, totalDays);
+                if(dailyX.length > 2) robustStlTrendData = calculateTrend(dailyX, robustTrendY);
 
                 // Iterative SSA (First Principal Component)
                 const L = 2 * 365;
-                const N = totalDays;
+                const N = dailyY.length;
                 const K = N - L + 1;
                 if (K > 0) {
                     const C = new Float64Array(L * L);
-                    for (let i = 0; i < L; i++) {
-                        for (let j = i; j < L; j++) {
+                    for(let i=0; i<L; i++) {
+                        for(let j=i; j<L; j++) {
                             let sum = 0;
-                            for (let k = 0; k < K; k++) sum += dailyY[i + k] * dailyY[j + k];
-                            C[i * L + j] = sum / K;
-                            C[j * L + i] = C[i * L + j];
+                            for(let k=0; k<K; k++) sum += dailyY[i+k] * dailyY[j+k];
+                            C[i*L + j] = sum / K;
+                            C[j*L + i] = C[i*L + j];
                         }
                     }
-
-                    const v = new Float64Array(L);
+                    
+                    let v = new Float64Array(L);
                     v.fill(1.0 / Math.sqrt(L));
-                    const v_next = new Float64Array(L);
-                    for (let iter = 0; iter < 20; iter++) {
+                    for(let iter=0; iter<20; iter++) {
+                        let v_next = new Float64Array(L);
                         let norm = 0;
-                        for (let i = 0; i < L; i++) {
+                        for(let i=0; i<L; i++) {
                             let sum = 0;
-                            const rowOff = i * L;
-                            for (let j = 0; j < L; j++) sum += C[rowOff + j] * v[j];
+                            for(let j=0; j<L; j++) sum += C[i*L + j] * v[j];
                             v_next[i] = sum;
                             norm += sum * sum;
                         }
                         norm = Math.sqrt(norm);
-                        if (norm > 0) for (let i = 0; i < L; i++) v[i] = v_next[i] / norm;
+                        if (norm > 0) for(let i=0; i<L; i++) v[i] = v_next[i] / norm;
                     }
-
+                    
                     const PC1 = new Float64Array(K);
-                    for (let k = 0; k < K; k++) {
+                    for(let k=0; k<K; k++) {
                         let sum = 0;
-                        for (let i = 0; i < L; i++) sum += dailyY[i + k] * v[i];
+                        for(let i=0; i<L; i++) sum += dailyY[i+k] * v[i];
                         PC1[k] = sum;
                     }
-
+                    
                     const ssaY = new Float64Array(N);
                     const countArr = new Float64Array(N);
-                    for (let i = 0; i < L; i++) {
-                        const vi = v[i];
-                        for (let j = 0; j < K; j++) {
-                            ssaY[i + j] += vi * PC1[j];
-                            countArr[i + j]++;
+                    for(let i=0; i<L; i++) {
+                        for(let j=0; j<K; j++) {
+                            ssaY[i+j] += v[i] * PC1[j];
+                            countArr[i+j]++;
                         }
                     }
-                    for (let i = 0; i < N; i++) ssaY[i] /= countArr[i];
+                    for(let i=0; i<N; i++) ssaY[i] /= countArr[i];
+                    
+                    if(dailyX.length > 2) ssaTrendData = calculateTrend(dailyX, Array.from(ssaY));
 
-                    if (N > 2) ssaTrendData = calculateTrend(dailyX, ssaY, false, N);
-
-                    // Interpolate back to records for the chart
-                    for (let i = 0; i < processed.length; i++) {
+                    // Interpolate back to hourly records for the chart
+                    for(let i=0; i<processed.length; i++) {
                         const t = ((processed[i]?.timestamp?.getTime() || 0) - t0) / 3600000;
-                        const dayIdxFloat = (t - 12) / 24;
+                        let dayIdxFloat = (t - 12) / 24;
                         let idx = Math.floor(dayIdxFloat);
                         if (idx < 0) idx = 0;
                         if (idx > N - 2) idx = N - 2;
                         if (N > 1) {
                             const d_clamped = Math.max(0, Math.min(1, dayIdxFloat - idx));
-                            processed[i].ssaTrendVal = ssaY[idx] + (ssaY[idx + 1] - ssaY[idx]) * d_clamped;
+                            processed[i].ssaTrendVal = ssaY[idx] + (ssaY[idx+1] - ssaY[idx]) * d_clamped;
                         } else if (N === 1) {
                             processed[i].ssaTrendVal = ssaY[0];
                         }
@@ -2977,105 +2804,49 @@ export default function App() {
                 }
             }
 
-            // Two-pass streaming Polynomial Trend (avoids allocating full-length trendPointsX/Y arrays)
-            let polyMinX = Infinity;
-            let polyMaxX = -Infinity;
-            let polyCount = 0;
+            let trendPointsX: number[] = [];
+            let trendPointsY: number[] = [];
+            
             for (let i = 0; i < processed.length; i++) {
                 const r = processed[i];
-                const tH = (r.timestamp.getTime() - t0) / 3600000;
                 let tVal: number | undefined = undefined;
                 if (ssaTrendData && r.ssaTrendVal !== undefined) tVal = r.ssaTrendVal;
                 else if (stlTrendData && r.stlTrendVal !== undefined) tVal = r.stlTrendVal;
-                else if (regTrend) tVal = regTrend.slope * tH + regTrend.intercept;
+                else if (regTrend) tVal = regTrend.slope * ((r.timestamp.getTime() - t0) / 3600000) + regTrend.intercept;
+                
                 if (tVal !== undefined && !isNaN(tVal)) {
-                    if (tH < polyMinX) polyMinX = tH;
-                    if (tH > polyMaxX) polyMaxX = tH;
-                    polyCount++;
+                    trendPointsX.push((r.timestamp.getTime() - t0) / 3600000);
+                    trendPointsY.push(tVal);
                 }
             }
 
-            let polyTrendData: { c0: number; c1: number; c2: number } | undefined = undefined;
-            if (polyCount > 2) {
-                const scaleX = (polyMaxX - polyMinX) > 0 ? (polyMaxX - polyMinX) : 1;
-                const offsetX = polyMinX;
-                let sumX = 0, sumX2 = 0, sumX3 = 0, sumX4 = 0;
-                let sumY = 0, sumXY = 0, sumX2Y = 0;
-
-                for (let i = 0; i < processed.length; i++) {
-                    const r = processed[i];
-                    const tH = (r.timestamp.getTime() - t0) / 3600000;
-                    let tVal: number | undefined = undefined;
-                    if (ssaTrendData && r.ssaTrendVal !== undefined) tVal = r.ssaTrendVal;
-                    else if (stlTrendData && r.stlTrendVal !== undefined) tVal = r.stlTrendVal;
-                    else if (regTrend) tVal = regTrend.slope * tH + regTrend.intercept;
-                    if (tVal !== undefined && !isNaN(tVal)) {
-                        const vx = (tH - offsetX) / scaleX;
-                        const vx2 = vx * vx;
-                        sumX += vx;
-                        sumX2 += vx2;
-                        sumX3 += vx2 * vx;
-                        sumX4 += vx2 * vx2;
-                        sumY += tVal;
-                        sumXY += vx * tVal;
-                        sumX2Y += vx2 * tVal;
-                    }
-                }
-
-                const det = polyCount * (sumX2 * sumX4 - sumX3 * sumX3)
-                    - sumX * (sumX * sumX4 - sumX2 * sumX3)
-                    + sumX2 * (sumX * sumX3 - sumX2 * sumX2);
-                if (Math.abs(det) >= 1e-12) {
-                    const c0_norm = (sumY * (sumX2 * sumX4 - sumX3 * sumX3)
-                        - sumX * (sumXY * sumX4 - sumX2Y * sumX3)
-                        + sumX2 * (sumXY * sumX3 - sumX2Y * sumX2)) / det;
-                    const c1_norm = (polyCount * (sumXY * sumX4 - sumX2Y * sumX3)
-                        - sumY * (sumX * sumX4 - sumX2 * sumX3)
-                        + sumX2 * (sumX * sumX2Y - sumX2 * sumXY)) / det;
-                    const c2_norm = (polyCount * (sumX2 * sumX2Y - sumX3 * sumXY)
-                        - sumX * (sumX * sumX2Y - sumX2 * sumXY)
-                        + sumY * (sumX * sumX3 - sumX2 * sumX2)) / det;
-                    const s1 = c1_norm / scaleX;
-                    const s2 = c2_norm / (scaleX * scaleX);
-                    polyTrendData = {
-                        c0: c0_norm - s1 * offsetX + s2 * offsetX * offsetX,
-                        c1: s1 - 2 * s2 * offsetX,
-                        c2: s2
-                    };
-                }
+            let polyTrendData = undefined;
+            if (trendPointsX.length > 2) {
+                polyTrendData = calculatePolyTrend(trendPointsX, trendPointsY);
             }
 
             setLinearTrend({ ...regTrend, lsqTrend, stlTrend: stlTrendData, robustStlTrend: robustStlTrendData, ssaTrend: ssaTrendData, polyTrend: polyTrendData });
             
-            // Calculate RMSE, MAE, ME with precomputed constituent parameters
+            // Calculate RMSE, MAE, ME
             let sumSqE = 0, sumAbsE = 0, sumE = 0, countE = 0;
-            const resLen = results.length;
-            const resW = new Float64Array(resLen);
-            const resAmp = new Float64Array(resLen);
-            const resPhaseRad = new Float64Array(resLen);
-            for (let k = 0; k < resLen; k++) {
-                resW[k] = 2 * Math.PI * results[k].freq;
-                resAmp[k] = results[k].amp;
-                resPhaseRad[k] = (results[k].v0 - results[k].phase) * (Math.PI / 180);
-            }
-            for (let i = 0; i < processed.length; i++) {
-                const r = processed[i];
+            processed.forEach(r => {
                 if (!r.isOutlier && !isNaN(r.filtered)) {
                     const rtRef = (r.timestamp.getTime() - baseTimeRef) / 3600000;
                     let p = fittedZ0;
                     if (!_isInsufficient) {
                         p += unifiedSlope * rtRef;
                     }
-                    for (let k = 0; k < resLen; k++) {
-                        p += resAmp[k] * Math.cos(resW[k] * rtRef + resPhaseRad[k]);
-                    }
+                    results.forEach(res => {
+                        const w = 2 * Math.PI * res.freq;
+                        p += res.amp * Math.cos(w * rtRef + (res.v0 - res.phase) * (Math.PI / 180));
+                    });
                     const e = r.filtered - p;
                     sumSqE += e * e;
                     sumAbsE += Math.abs(e);
                     sumE += e;
                     countE++;
                 }
-            }
+            });
             const rVal = countE > 0 ? Math.sqrt(sumSqE / countE) : 0;
             const mae = countE > 0 ? sumAbsE / countE : 0;
             const me = countE > 0 ? sumE / countE : 0;
@@ -3084,7 +2855,7 @@ export default function App() {
             setMeVal(me);
         }
 
-        const finalProcessed = interpSettings.enabled ? doInterpolation(interpSettings, processed, true) : processed;
+        const finalProcessed = interpSettings.enabled ? doInterpolation(interpSettings, processed) : processed;
         setLoadingProgress(100);
         setRecords(finalProcessed);
       } catch (err) {
@@ -3106,21 +2877,19 @@ export default function App() {
       setCombinationSettings(settings);
       if (!records.length) return;
       const currentSensor = selectedSensor;
-      const updatedRecords = records.map(r => ({ ...r }));
+      const updatedRecords = [...records];
       
       if (!settings.enabled) {
          for (let i = 0; i < updatedRecords.length; i++) {
              updatedRecords[i].combined = NaN;
          }
       } else {
-         const curArr = validCache[currentSensor];
          for (let i = 0; i < updatedRecords.length; i++) {
-             let combinedVal = curArr && i < curArr.length ? curArr[i] : NaN;
+             let combinedVal = validCache[currentSensor]?.[i]?.filtered ?? NaN;
              if (isNaN(combinedVal)) {
-                 for (let sIdx = 0; sIdx < settings.sourceSensors.length; sIdx++) {
-                     const srcArr = validCache[settings.sourceSensors[sIdx]];
-                     const srcValid = srcArr && i < srcArr.length ? srcArr[i] : NaN;
-                     if (!isNaN(srcValid)) {
+                 for (const source of settings.sourceSensors) {
+                     const srcValid = validCache[source]?.[i]?.filtered;
+                     if (srcValid !== undefined && !isNaN(srcValid)) {
                          combinedVal = srcValid;
                          break;
                      }
@@ -3131,7 +2900,7 @@ export default function App() {
       }
       
       // Every time we update combination, we must re-evaluate interpolation on top of it.
-      const finalRecords = doInterpolation(interpolationSettings, updatedRecords, true);
+      const finalRecords = doInterpolation(interpolationSettings, updatedRecords);
       setRecords(finalRecords);
   };
 
@@ -3152,163 +2921,121 @@ export default function App() {
       setIsLoading(true);
       let completedFiles = 0;
 
-      const testFormats = ['dd/MM/yyyy HH:mm:ss', 'dd/MM/yyyy HH:mm', 'ddMMyyyy HH:mm', 'dd-MM-yyyy HH:mm', 'yyyy-MM-dd HH:mm:ss', 'dd-MM-yyyy HH:mm:ss', 'yyyy-MM-dd HH:mm'];
+      try {
+        const filePromises = Array.from(files).map((file) => {
+          return new Promise<Papa.ParseResult<any>>((resolve, reject) => {
+            // First read as text to detect special formats
+            const reader = new FileReader();
+            reader.onload = (event) => {
+                const text = event.target?.result as string;
+                const lines = text.trim().split('\n');
+                if (lines.length > 0) {
+                    const firstLine = lines[0];
+                    // Split by tabs or multiple spaces first
+                    let p = firstLine.split(/\t|\s{2,}/).filter(x => x.trim() !== "");
+                    
+                    // IF we have only 2 parts and it's not a full timestamp, maybe it's space delimited
+                    if (p.length < 3) {
+                        p = firstLine.split(/\s+/).filter(x => x.trim() !== "");
+                    }
 
-      const parseSingleFileStreaming = async (file: File): Promise<{ data: any[]; fields: string[] }> => {
-        const headText = await file.slice(0, 16384).text();
-        let firstLine = '';
-        const firstNewline = headText.indexOf('\n');
-        const headFirst = (firstNewline === -1 ? headText : headText.slice(0, firstNewline)).trim();
-        if (headFirst) {
-          firstLine = headFirst;
-        } else {
-          const splitLines = headText.split(/\r?\n/);
-          for (let li = 0; li < splitLines.length; li++) {
-            const t = splitLines[li].trim();
-            if (t) { firstLine = t; break; }
-          }
-        }
+                    if (p.length >= 2) {
+                        const testFormats = ['dd/MM/yyyy HH:mm:ss', 'dd/MM/yyyy HH:mm', 'ddMMyyyy HH:mm', 'dd-MM-yyyy HH:mm', 'yyyy-MM-dd HH:mm:ss', 'dd-MM-yyyy HH:mm:ss', 'yyyy-MM-dd HH:mm'];
+                        
+                        // Strategy 1: Column 1 is full timestamp
+                        const raw1 = p[0].trim();
+                        let isStrategy1 = false;
+                        for (const fmt of testFormats) {
+                            if (isValid(parse(raw1, fmt, new Date()))) {
+                                isStrategy1 = true;
+                                break;
+                            }
+                        }
+                        
+                        // Strategy 2: Column 1 + Column 2 is timestamp
+                        const tsCombined = (p[0].trim() + " " + p[1].trim()).trim();
+                        let isStrategy2 = false;
+                        for (const fmt of testFormats) {
+                            if (isValid(parse(tsCombined, fmt, new Date()))) {
+                                isStrategy2 = true;
+                                break;
+                            }
+                        }
 
-        let detectedStrategy: 1 | 2 | 0 = 0;
-        if (firstLine) {
-          let p = firstLine.split(/\t|\s{2,}/).filter(x => x.trim() !== "");
-          if (p.length < 3) {
-            p = firstLine.split(/\s+/).filter(x => x.trim() !== "");
-          }
-          if (p.length >= 2) {
-            const raw1 = p[0].trim();
-            let isStrategy1 = false;
-            for (const fmt of testFormats) {
-              if (isValid(parse(raw1, fmt, new Date()))) {
-                isStrategy1 = true;
-                break;
-              }
-            }
-            const tsCombined = (p[0].trim() + " " + p[1].trim()).trim();
-            let isStrategy2 = false;
-            for (const fmt of testFormats) {
-              if (isValid(parse(tsCombined, fmt, new Date()))) {
-                isStrategy2 = true;
-                break;
-              }
-            }
-            if (isStrategy2 && p.length >= 3) {
-              detectedStrategy = 2;
-            } else if (isStrategy1) {
-              detectedStrategy = 1;
-            }
-          }
-        }
-
-        if (detectedStrategy === 1 || detectedStrategy === 2) {
-          const rows: any[] = [];
-          const CHUNK_BYTES = 4 * 1024 * 1024;
-          let offset = 0;
-          let leftover = '';
-          let fields: string[] = [];
-
-          const pushCustomLine = (rawLine: string) => {
-            const line = rawLine.trim();
-            if (!line) return;
-            if (detectedStrategy === 2) {
-              const parts = line.split(/\t|\s+/).filter(x => x.trim() !== "");
-              if (parts.length < 3) return;
-              const obj: any = { 'Timestamp': (parts[0].trim() + " " + parts[1].trim()).trim() };
-              for (let i = 2; i < parts.length; i++) {
-                obj[`Sensor ${i - 1} (cm)`] = parts[i].trim();
-              }
-              if (fields.length === 0) fields = Object.keys(obj);
-              rows.push(obj);
-            } else {
-              const parts = line.split(/\t|\s{2,}/).filter(x => x.trim() !== "");
-              if (parts.length < 2) return;
-              const obj: any = { 'Timestamp': parts[0].trim() };
-              for (let i = 1; i < parts.length; i++) {
-                obj[`Sensor ${i} (cm)`] = parts[i].trim();
-              }
-              if (fields.length === 0) fields = Object.keys(obj);
-              rows.push(obj);
-            }
-          };
-
-          while (offset < file.size) {
-            const nextOffset = Math.min(file.size, offset + CHUNK_BYTES);
-            const chunkText = leftover + await file.slice(offset, nextOffset).text();
-            let lineStart = 0;
-            let nlIdx = chunkText.indexOf('\n', lineStart);
-            while (nlIdx !== -1) {
-              pushCustomLine(chunkText.slice(lineStart, nlIdx));
-              lineStart = nlIdx + 1;
-              nlIdx = chunkText.indexOf('\n', lineStart);
-            }
-            leftover = chunkText.slice(lineStart);
-            offset = nextOffset;
-            await new Promise<void>(r => setTimeout(r, 0));
-          }
-          if (leftover.trim()) {
-            pushCustomLine(leftover);
-          }
-          return { data: rows, fields };
-        }
-
-        // Fallback to chunked PapaParse for standard CSVs (zero duplicate copy)
-        return new Promise<{ data: any[]; fields: string[] }>((resolve, reject) => {
-          const rows: any[] = [];
-          let detectedFields: string[] = [];
-          Papa.parse(file, {
-            header: true,
-            skipEmptyLines: true,
-            worker: false,
-            chunkSize: 2 * 1024 * 1024,
-            chunk: (chunkRes: Papa.ParseResult<any>) => {
-              if (detectedFields.length === 0 && chunkRes.meta?.fields) {
-                detectedFields = chunkRes.meta.fields;
-              }
-              const chunkData = chunkRes.data;
-              if (Array.isArray(chunkData)) {
-                for (let ci = 0; ci < chunkData.length; ci++) {
-                  rows.push(chunkData[ci]);
+                        if (isStrategy2 && p.length >= 3) {
+                            // Format: Date | Time | Val...
+                            setTimeout(() => {
+                                const data = lines.map(line => {
+                                    const parts = line.split(/\t|\s+/).filter(x => x.trim() !== "");
+                                    const obj: any = { 'Timestamp': (parts[0]?.trim() + " " + parts[1]?.trim()).trim() };
+                                    for (let i = 2; i < parts.length; i++) {
+                                        obj[`Sensor ${i - 1} (cm)`] = parts[i]?.trim();
+                                    }
+                                    return obj;
+                                });
+                                resolve({ data, meta: { fields: Object.keys(data[0]) }, errors: [] } as any);
+                            }, 50);
+                            return;
+                        } else if (isStrategy1) {
+                            // Format: FullTimestamp | Val...
+                            setTimeout(() => {
+                                const data = lines.map(line => {
+                                    const parts = line.split(/\t|\s{2,}/).filter(x => x.trim() !== "");
+                                    const obj: any = { 'Timestamp': parts[0].trim() };
+                                    for (let i = 1; i < parts.length; i++) {
+                                        obj[`Sensor ${i} (cm)`] = parts[i]?.trim();
+                                    }
+                                    return obj;
+                                });
+                                resolve({ data, meta: { fields: Object.keys(data[0]) }, errors: [] } as any);
+                            }, 50);
+                            return;
+                        }
+                    }
                 }
-              }
-            },
-            complete: () => resolve({ data: rows, fields: detectedFields }),
-            error: reject
+                
+                // Fallback to PapaParse for standard CSVs
+                Papa.parse(file, {
+                  header: true,
+                  skipEmptyLines: true,
+                  worker: false, // Disabled to prevent postMessage structured clone out-of-memory on huge files
+                  complete: resolve,
+                  error: reject
+                });
+            };
+            reader.readAsText(file);
+          }).then(res => {
+            completedFiles++;
+            setLoadingProgress(prev => Math.max(prev, Math.round(10 + (completedFiles / files.length) * 45)));
+            return res;
           });
         });
-      };
 
-      try {
-        const fileList = Array.from(files);
-        let firstFields: string[] | null = null;
-        const mergedData: any[] = [];
-
-        for (let fi = 0; fi < fileList.length; fi++) {
-          const res = await parseSingleFileStreaming(fileList[fi]);
-          completedFiles++;
-          setLoadingProgress(prev => Math.max(prev, Math.round(10 + (completedFiles / fileList.length) * 45)));
-
-          if (firstFields === null) {
-            firstFields = res.fields;
-          } else if (JSON.stringify(res.fields) !== JSON.stringify(firstFields)) {
-            alert('Error: File CSV yang di-merge tidak memiliki judul header yang sama persis!');
-            setIsLoading(false);
-            return;
-          }
-
-          for (let ri = 0; ri < res.data.length; ri++) {
-            mergedData.push(res.data[ri]);
-            res.data[ri] = null;
-          }
-          res.data.length = 0;
-        }
-
+        const results = await Promise.all(filePromises);
         setLoadingProgress(prev => Math.max(prev, 65));
         setLoadingMessage('MENYIAPKAN GRAFIK...');
+        
+        // Validate headers if merging multiple files
+        if (results.length > 1) {
+          const firstHeader = JSON.stringify(results[0].meta.fields);
+          for (let i = 1; i < results.length; i++) {
+            if (JSON.stringify(results[i].meta.fields) !== firstHeader) {
+              alert('Error: File CSV yang di-merge tidak memiliki judul header yang sama persis!');
+              setIsLoading(false);
+              return; // Abort if headers mismatch
+            }
+          }
+        }
+
+        // Merge Data
+        let mergedData: any[] = [];
+        results.forEach(res => {
+          mergedData = mergedData.concat(res.data);
+        });
 
         // Detect StationID / StationId from imported CSV rows if available
         let importedStationId = "";
-        for (let ri = 0; ri < mergedData.length; ri++) {
-          const row = mergedData[ri];
+        for (const row of mergedData) {
           if (!row) continue;
           const rawId = row.StationID ?? row.StationId ?? row.stationId ?? row.station_id ?? row.Id_Sta ?? row.ID_STA;
           if (rawId !== undefined && rawId !== null && String(rawId).trim() !== "") {
@@ -3336,7 +3063,7 @@ export default function App() {
           setStationId("");
         }
 
-        const fields = firstFields || [];
+        const fields = results[0].meta.fields || [];
         const detectedSensors = fields.filter((f:string) => {
            const lowerF = f.toLowerCase();
            return lowerF.includes('(m)') || lowerF.includes('(cm)') || lowerF.startsWith('sensor');
@@ -3408,86 +3135,52 @@ export default function App() {
             const steps = activeInterval === 1 ? diffMinutes : diffHours;
             const stepMs = activeInterval * 60000;
 
-            const predData: any[] = new Array(steps + 1);
-            const startMs = start.getTime();
+            const predData = [];
             const t0 = records[0]?.timestamp?.getTime() || 0;
             const yearRef = records[0]?.timestamp?.getUTCFullYear() || new Date().getUTCFullYear();
             const baseTimeRef = Date.UTC(yearRef, 0, 1, 0, 0, 0);
-            const dailyStats = new Map<string, { max: number; min: number }>();
+            const dailyStats: Record<string, any> = {};
 
-            const numComps = harmonicResults.length;
-            const wArr = new Float64Array(numComps);
-            const ampArr = new Float64Array(numComps);
-            const v0MinusPhaseRad = new Float64Array(numComps);
-            const compNames: string[] = new Array(numComps);
-            const DEG2RAD = Math.PI / 180;
-            for (let k = 0; k < numComps; k++) {
-                const res = harmonicResults[k];
-                wArr[k] = 2 * Math.PI * res.freq;
-                ampArr[k] = res.amp;
-                v0MinusPhaseRad[k] = (res.v0 - res.phase) * DEG2RAD;
-                compNames[k] = res.comp;
-            }
-            const nodalByYear = new Map<number, { f: Float64Array; uRad: Float64Array }>();
-            const slopeToUse = useTrendInPrediction
-                ? (linearTrend?.ssaTrend?.slope || linearTrend?.robustStlTrend?.slope || linearTrend?.slope || 0)
-                : 0;
+            const calcValue = (d: Date) => {
+                const t = (d.getTime() - t0) / 3600000;
+                const tRef = (d.getTime() - baseTimeRef) / 3600000;
+                let val = z0;
+                const astroPred = getAstroArgs(d.getUTCFullYear());
+                
+                harmonicResults.forEach(res => {
+                    const w = 2 * Math.PI * res.freq;
+                    const nodal = getNodalCorrections(astroPred, res.comp);
+                    val += res.amp * nodal.f * Math.cos(w * tRef + (res.v0 + nodal.u - res.phase) * (Math.PI / 180));
+                });
+                if (useTrendInPrediction) {
+                    const slopeToUse = linearTrend?.ssaTrend?.slope || linearTrend?.robustStlTrend?.slope || linearTrend?.slope || 0;
+                    val += slopeToUse * t;
+                }
+                return val;
+            };
 
             for (let s = 0; s <= steps; s++) {
-                const dMs = startMs + s * stepMs;
-                const d = new Date(dMs);
-                const yr = d.getUTCFullYear();
-                let yrNodal = nodalByYear.get(yr);
-                if (!yrNodal) {
-                    const astroPred = getAstroArgs(yr);
-                    const fArr = new Float64Array(numComps);
-                    const uRadArr = new Float64Array(numComps);
-                    for (let k = 0; k < numComps; k++) {
-                        const n = getNodalCorrections(astroPred, compNames[k]);
-                        fArr[k] = n.f;
-                        uRadArr[k] = n.u * DEG2RAD;
-                    }
-                    yrNodal = { f: fArr, uRad: uRadArr };
-                    nodalByYear.set(yr, yrNodal);
-                }
-
-                const tRef = (dMs - baseTimeRef) / 3600000;
-                let val = z0;
-                const fArr = yrNodal.f;
-                const uRadArr = yrNodal.uRad;
-                for (let k = 0; k < numComps; k++) {
-                    val += ampArr[k] * fArr[k] * Math.cos(wArr[k] * tRef + v0MinusPhaseRad[k] + uRadArr[k]);
-                }
-                if (slopeToUse !== 0) {
-                    val += slopeToUse * ((dMs - t0) / 3600000);
-                }
-
+                const d = new Date(start.getTime() + s * stepMs);
+                const val = calcValue(d);
                 const dayKey = formatUTC(d, 'yyyyMMdd');
-                let st = dailyStats.get(dayKey);
-                if (!st) {
-                    st = { max: val, min: val };
-                    dailyStats.set(dayKey, st);
-                } else {
-                    if (val > st.max) st.max = val;
-                    if (val < st.min) st.min = val;
-                }
 
-                predData[s] = {
+                if (!dailyStats[dayKey]) dailyStats[dayKey] = { max: -Infinity, min: Infinity };
+                if (val > dailyStats[dayKey].max) dailyStats[dayKey].max = val;
+                if (val < dailyStats[dayKey].min) dailyStats[dayKey].min = val;
+
+                predData.push({
                     time: formatUTC(d, 'ddMMyy'),
                     fullTime: formatUTC(d, 'dd/MM/yyyy HH:mm:ss') + ' UTC',
-                    value: Math.round(val * 1000) / 1000,
+                    value: parseFloat(val.toFixed(3)),
                     timestamp: d,
-                    timeMs: dMs,
                     dayKey: dayKey
-                };
+                });
             }
 
             // Assign daily extremes
-            for (let s = 0; s < predData.length; s++) {
-                const p = predData[s];
-                const st = dailyStats.get(p.dayKey)!;
-                p.dayMax = st.max;
-                p.dayMin = st.min;
+            for (const p of predData) {
+                p.dayMax = dailyStats[p.dayKey].max;
+                p.dayMin = dailyStats[p.dayKey].min;
             }
 
             setLoadingProgress(100);
@@ -3510,62 +3203,58 @@ export default function App() {
   const exportPredictions = (formatType: 'csv' | 'txt') => {
     if (!predictions.length) return;
     
-    // Build Fast UTC Formatter for predictions
+    // Build Fast UTC Formatter for predictions (dd/MM/yyyy HH:mm:ss)
     const formatTimestamp = (date: Date) => {
-        return formatType === 'csv'
-            ? formatUTC(date, 'yyyy-MM-dd HH:mm:ss')
-            : formatUTC(date, 'dd/MM/yyyy HH:mm:ss');
+        const utcTime = date.getTime() + date.getTimezoneOffset() * 60000;
+        const d = new Date(utcTime);
+        const pad = (n: number) => n.toString().padStart(2, '0');
+        if (formatType === 'csv') {
+            return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+        }
+        return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
     };
 
-    const CHUNK_LINES = 4000;
-    const chunks: BlobPart[] = [];
-    let lineBuf: string[] = [];
-
+    let content = "";
     if (formatType === 'csv') {
-      lineBuf.push("Timestamp,Predicted Height (cm)");
-      for (let i = 0; i < predictions.length; i++) {
-        const p = predictions[i];
+      const lines = ["Timestamp,Predicted Height (cm)"];
+      predictions.forEach(p => {
         const valCm = Math.round(Number(p.value) * 100);
-        lineBuf.push(`${formatTimestamp(p.timestamp)},${valCm}`);
-        if (lineBuf.length >= CHUNK_LINES) {
-          chunks.push(lineBuf.join('\n') + '\n');
-          lineBuf = [];
-        }
-      }
-      if (lineBuf.length > 0) chunks.push(lineBuf.join('\n'));
+        lines.push(`${formatTimestamp(p.timestamp)},${valCm}`);
+      });
+      content = lines.join('\n');
     } else {
+      const lines: string[] = [];
       const activeStation = stationNameRef.current || chartTitle;
-      lineBuf.push(`Station: ${activeStation} (Prediction)`);
+      lines.push(`Station: ${activeStation} (Prediction)`);
       if (stationLatRef.current || stationLonRef.current) {
-          lineBuf.push(`Latitude: ${stationLatRef.current || '-'}`);
-          lineBuf.push(`Longitude: ${stationLonRef.current || '-'}`);
+          lines.push(`Latitude: ${stationLatRef.current || '-'}`);
+          lines.push(`Longitude: ${stationLonRef.current || '-'}`);
       }
-      lineBuf.push(`Type: WATERLEVEL`);
-      lineBuf.push(`Datum: MSL`);
-      lineBuf.push(`Reference: ${isNaN(z0) ? '0.000' : z0.toFixed(3)}`);
-      lineBuf.push(`Date Format: DD.MM.YYYY hh:mm:ss`);
-      lineBuf.push(`Data Start`);
+      lines.push(`Type: WATERLEVEL`);
+      lines.push(`Datum: MSL`);
+      lines.push(`Reference: ${isNaN(z0) ? '0.000' : z0.toFixed(3)}`);
+      lines.push(`Date Format: DD.MM.YYYY hh:mm:ss`);
+      lines.push(`Data Start`);
 
-      for (let i = 0; i < predictions.length; i++) {
-          const p = predictions[i];
-          const num = Number(p.value);
-          const valStr = (typeof num !== 'number' || isNaN(num) || num === 999 || num === -999) ? '999' : Math.round(num * 100).toString();
-          lineBuf.push(`${formatTimestamp(p.timestamp)}\t${valStr}`);
-          if (lineBuf.length >= CHUNK_LINES) {
-              chunks.push(lineBuf.join('\r\n') + '\r\n');
-              lineBuf = [];
-          }
-      }
-      if (lineBuf.length > 0) chunks.push(lineBuf.join('\r\n'));
+      predictions.forEach(p => {
+          let rowStr = formatTimestamp(p.timestamp);
+          const getStrVal = (val: any) => {
+              const num = Number(val);
+              if (typeof num !== 'number' || isNaN(num) || num === 999 || num === -999) return '999';
+              return Math.round(num * 100).toString();
+          };
+          lines.push(`${rowStr}\t${getStrVal(p.value)}`);
+      });
+      content = lines.join('\r\n');
     }
-    const blob = new Blob(chunks, { type: 'text/plain' });
+    const blob = new Blob([content], { type: 'text/plain' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
     const cleanTitle = (chartTitle || 'Chart').trim().replace(/[/\\?%*:|"<> ]/g, '-');
     link.download = `BIG-Tidal-Prediction-${cleanTitle}-${predStartDate}-${predEndDate}.${formatType}`;
     link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    URL.revokeObjectURL(url);
   };
 
   const [showExportModal, setShowExportModal] = useState(false);
@@ -3605,8 +3294,89 @@ export default function App() {
     const isOneMinuteData = records.length > 1 && Math.abs((records[1]?.timestamp?.getTime() || 0) - (records[0]?.timestamp?.getTime() || 0)) >= 59000 && Math.abs((records[1]?.timestamp?.getTime() || 0) - (records[0]?.timestamp?.getTime() || 0)) <= 61000;
     const currentMode = isOneMinuteData ? exportIntervalMode : '1_minute';
 
-    const startTimeMs = exportHydrasStart ? new Date(exportHydrasStart + 'Z').getTime() : -Infinity;
-    const endTimeMs = exportHydrasEnd ? new Date(exportHydrasEnd + 'Z').getTime() : Infinity;
+    let exportRecords = records;
+
+    if (exportHydrasStart) {
+        const startTime = new Date(exportHydrasStart + 'Z').getTime();
+        exportRecords = exportRecords.filter(r => r.timestamp.getTime() >= startTime);
+    }
+    if (exportHydrasEnd) {
+        const endTime = new Date(exportHydrasEnd + 'Z').getTime();
+        exportRecords = exportRecords.filter(r => r.timestamp.getTime() <= endTime);
+    }
+
+    if (currentMode === 'hourly_sampling') {
+        exportRecords = exportRecords.filter(r => r.timestamp.getMinutes() === 0 && r.timestamp.getSeconds() === 0);
+    } else if (currentMode === 'hourly_average') {
+        const grouped = new Map<number, typeof exportRecords>();
+        exportRecords.forEach(r => {
+            const hr = new Date(r.timestamp);
+            hr.setMinutes(0, 0, 0);
+            const key = hr.getTime();
+            if (!grouped.has(key)) grouped.set(key, []);
+            grouped.get(key)!.push(r);
+        });
+
+        exportRecords = Array.from(grouped.entries()).map(([ts, group]) => {
+            const avgRecord = { ...group[group.length - 1], timestamp: new Date(ts) };
+            
+            let filteredSum = 0;
+            let filteredCount = 0;
+            let combinedSum = 0;
+            let combinedCount = 0;
+            group.forEach(r => {
+                if (typeof r.filtered === 'number' && !isNaN(r.filtered)) {
+                    filteredSum += r.filtered;
+                    filteredCount++;
+                }
+                if (typeof r.combined === 'number' && !isNaN(r.combined)) {
+                    combinedSum += r.combined;
+                    combinedCount++;
+                }
+            });
+            avgRecord.filtered = filteredCount > 0 ? filteredSum / filteredCount : NaN;
+            avgRecord.combined = combinedCount > 0 ? combinedSum / combinedCount : NaN;
+
+            const avgSamples: Record<string, number> = {};
+            if (group[0].allSamples) {
+                const sampleKeys = Object.keys(group[0].allSamples);
+                sampleKeys.forEach(k => {
+                    let sum = 0;
+                    let count = 0;
+                    group.forEach(r => {
+                         if (r.allSamples && typeof r.allSamples[k] === 'number' && !isNaN(r.allSamples[k])) {
+                             sum += r.allSamples[k];
+                             count++;
+                         }
+                    });
+                    avgSamples[k] = count > 0 ? sum / count : NaN;
+                });
+            }
+            avgRecord.allSamples = avgSamples;
+
+            return avgRecord;
+        });
+    }
+
+    const lines: string[] = [];
+    if (withHydrasHeader) {
+        const activeStation = stationNameRef.current || chartTitle;
+        lines.push(`Station: ${activeStation}`);
+        if (stationLatRef.current || stationLonRef.current) {
+            lines.push(`Latitude: ${stationLatRef.current || '-'}`);
+            lines.push(`Longitude: ${stationLonRef.current || '-'}`);
+        }
+        lines.push(`Type: WATERLEVEL`);
+        lines.push(`Datum: MSL`);
+        lines.push(`Reference: ${isNaN(z0) ? '0.000' : z0.toFixed(3)}`);
+        lines.push(`Date Format: DD.MM.YYYY hh:mm:ss`);
+        lines.push(`Data Start`);
+    }
+
+    // Build Fast UTC Formatter for dd/MM/yyyy HH:mm:ss
+    const formatTimestamp = (date: Date) => {
+        return formatUTC(date, 'dd/MM/yyyy HH:mm:ss');
+    };
 
     const getRawNumericVal = (r: any, k: string) => {
         if (k.endsWith('(Valid)')) {
@@ -3629,157 +3399,52 @@ export default function App() {
         return typeof num === 'number' && !isNaN(num) && num !== 999 && num !== -999;
     };
 
-    const nanValueStr = hydrasNanMode === 'nan_text'
-        ? 'NaN'
-        : (hydrasNanMode === 'custom' ? (hydrasNanCustomVal !== '' ? hydrasNanCustomVal : 'NaN') : '999');
-
-    const CHUNK_LINES = 4000;
-    const chunks: BlobPart[] = [];
-    let lineBuf: string[] = [];
-
-    if (withHydrasHeader) {
-        const activeStation = stationNameRef.current || chartTitle;
-        lineBuf.push(`Station: ${activeStation}`);
-        if (stationLatRef.current || stationLonRef.current) {
-            lineBuf.push(`Latitude: ${stationLatRef.current || '-'}`);
-            lineBuf.push(`Longitude: ${stationLonRef.current || '-'}`);
-        }
-        lineBuf.push(`Type: WATERLEVEL`);
-        lineBuf.push(`Datum: MSL`);
-        lineBuf.push(`Reference: ${isNaN(z0) ? '0.000' : z0.toFixed(3)}`);
-        lineBuf.push(`Date Format: DD.MM.YYYY hh:mm:ss`);
-        lineBuf.push(`Data Start`);
-    }
-
-    const flushLineBuf = (finalFlush = false) => {
-        if (lineBuf.length >= CHUNK_LINES || (finalFlush && lineBuf.length > 0)) {
-            chunks.push(lineBuf.join('\r\n') + (finalFlush ? '' : '\r\n'));
-            lineBuf = [];
-        }
+    const getNanRepresentation = () => {
+        if (hydrasNanMode === 'nan_text') return 'NaN';
+        if (hydrasNanMode === 'custom') return hydrasNanCustomVal !== '' ? hydrasNanCustomVal : 'NaN';
+        return '999'; // default HYDRAS standard
     };
 
-    if (currentMode === 'hourly_average') {
-        const sensorNames = availableSensors;
-        const numSensors = sensorNames.length;
-        const grouped = new Map<number, {
-            fSum: number; fCnt: number;
-            cSum: number; cCnt: number;
-            iSum: number; iCnt: number;
-            sSums: Float64Array; sCnts: Int32Array;
-        }>();
+    const nanValueStr = getNanRepresentation();
 
-        for (let ri = 0; ri < records.length; ri++) {
-            const r = records[ri];
-            const tMs = r.timestamp.getTime();
-            if (tMs < startTimeMs || tMs > endTimeMs) continue;
-            const hrKey = Math.floor(tMs / 3600000) * 3600000;
-            let agg = grouped.get(hrKey);
-            if (!agg) {
-                agg = {
-                    fSum: 0, fCnt: 0,
-                    cSum: 0, cCnt: 0,
-                    iSum: 0, iCnt: 0,
-                    sSums: new Float64Array(numSensors),
-                    sCnts: new Int32Array(numSensors)
-                };
-                grouped.set(hrKey, agg);
-            }
-            if (typeof r.filtered === 'number' && !isNaN(r.filtered)) { agg.fSum += r.filtered; agg.fCnt++; }
-            if (typeof r.combined === 'number' && !isNaN(r.combined)) { agg.cSum += r.combined; agg.cCnt++; }
-            if (typeof r.interpolated === 'number' && !isNaN(r.interpolated)) { agg.iSum += r.interpolated; agg.iCnt++; }
-            if (r.allSamples) {
-                for (let si = 0; si < numSensors; si++) {
-                    const sv = r.allSamples[sensorNames[si]];
-                    if (typeof sv === 'number' && !isNaN(sv)) {
-                        agg.sSums[si] += sv;
-                        agg.sCnts[si]++;
-                    }
-                }
-            }
-        }
-
-        const keyMap = selectedKeys.map((k) => {
-            if (k.endsWith(' (Valid)')) {
-                const sn = k.replace(' (Valid)', '');
-                return { type: sn === selectedSensor ? 'filtered' : 'sample', sIdx: sensorNames.indexOf(sn) };
-            } else if (k.endsWith(' (Combined)')) {
-                const sn = k.replace(' (Combined)', '');
-                return { type: sn === selectedSensor ? 'combined' : 'sample', sIdx: sensorNames.indexOf(sn) };
-            } else if (k.endsWith(' (Interpolated)')) {
-                const sn = k.replace(' (Interpolated)', '');
-                return { type: sn === selectedSensor ? 'interpolated' : 'sample', sIdx: sensorNames.indexOf(sn) };
-            }
-            return { type: 'sample', sIdx: sensorNames.indexOf(k) };
-        });
-
-        grouped.forEach((agg, ts) => {
-            let hasAnyValid = false;
-            const vals = new Array<string>(keyMap.length);
-            for (let ki = 0; ki < keyMap.length; ki++) {
-                const km = keyMap[ki];
-                let num = NaN;
-                if (km.type === 'filtered') num = agg.fCnt > 0 ? agg.fSum / agg.fCnt : NaN;
-                else if (km.type === 'combined') num = agg.cCnt > 0 ? agg.cSum / agg.cCnt : NaN;
-                else if (km.type === 'interpolated') num = agg.iCnt > 0 ? agg.iSum / agg.iCnt : NaN;
-                else if (km.sIdx >= 0) num = agg.sCnts[km.sIdx] > 0 ? agg.sSums[km.sIdx] / agg.sCnts[km.sIdx] : NaN;
-
-                if (isValidNumericValue(num)) {
-                    hasAnyValid = true;
-                    vals[ki] = Math.round(num * 100).toString();
-                } else {
-                    vals[ki] = nanValueStr;
-                }
-            }
-            if (hydrasNanMode === 'empty' && !hasAnyValid) return;
-            lineBuf.push(`${formatUTC(new Date(ts), 'dd/MM/yyyy HH:mm:ss')}\t${vals.join('\t')}`);
-            flushLineBuf(false);
-        });
-    } else {
-        for (let ri = 0; ri < records.length; ri++) {
-            const r = records[ri];
-            const tMs = r.timestamp.getTime();
-            if (tMs < startTimeMs || tMs > endTimeMs) continue;
-            if (currentMode === 'hourly_sampling' && (r.timestamp.getUTCMinutes() !== 0 || r.timestamp.getUTCSeconds() !== 0)) continue;
-
-            let hasAnyValid = false;
-            const vals = new Array<string>(selectedKeys.length);
-            for (let ki = 0; ki < selectedKeys.length; ki++) {
-                const num = getRawNumericVal(r, selectedKeys[ki]);
-                if (isValidNumericValue(num)) {
-                    hasAnyValid = true;
-                    vals[ki] = Math.round(num * 100).toString();
-                } else {
-                    vals[ki] = nanValueStr;
-                }
-            }
-            if (hydrasNanMode === 'empty' && !hasAnyValid) continue;
-            lineBuf.push(`${formatUTC(r.timestamp, 'dd/MM/yyyy HH:mm:ss')}\t${vals.join('\t')}`);
-            flushLineBuf(false);
-        }
+    // If 'empty' mode is selected, remove any rows where selected sensors have no valid data (timestamp and values omitted entirely)
+    if (hydrasNanMode === 'empty') {
+        exportRecords = exportRecords.filter(r => selectedKeys.some(k => isValidNumericValue(getRawNumericVal(r, k))));
     }
-    flushLineBuf(true);
 
-    const blob = new Blob(chunks, { type: 'text/plain' });
+    exportRecords.forEach(r => {
+        let rowStr = formatTimestamp(r.timestamp);
+        selectedKeys.forEach(k => {
+            const num = getRawNumericVal(r, k);
+            const getStrVal = (n: number | undefined | null) => {
+                if (!isValidNumericValue(n)) return nanValueStr;
+                return Math.round(n * 100).toString();
+            };
+            rowStr += `\t${getStrVal(num)}`;
+        });
+        lines.push(rowStr);
+    });
+
+    const content = lines.join('\r\n');
+    const blob = new Blob([content], { type: 'text/plain' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
     link.download = `Export_HYDRAS_${fileName.replace('.csv', '').replace('.txt', '')}.txt`; // Maintain uploaded format
     link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
     setShowExportModal(false);
   };
 
   const exportLogTxt = () => {
     let grossErrors = 0;
     const sensorKey = selectedSensor || availableSensors[0] || '';
-    for (let i = 0; i < rawData.length; i++) {
-      const row = rawData[i];
-      const valStr = row && row[sensorKey] != null ? String(row[sensorKey]).trim() : "";
-      const valRaw = parseFloat(valStr.replace(',', '.'));
+    rawData.forEach(row => {
+      const valStr = (row[sensorKey] || "").toString().trim();
+      let valRaw = parseFloat(valStr.replace(',', '.'));
       if (isNaN(valRaw) || valRaw === 999 || valRaw === -999 || valRaw < -200 || valRaw > 900) {
         grossErrors++;
       }
-    }
+    });
 
     const isCurrentCm = sensorKey.toLowerCase().includes('(cm)');
 
@@ -3820,10 +3485,7 @@ export default function App() {
     }
     logContent += `11. Interpolasi Gaps: ${interpolationSettings.enabled ? 'Aktif' : 'Tidak Aktif'} (Maks Gap: ${interpolationSettings.maxGapMinutes} menit)\n\n`;
     
-    let outlierCount = 0;
-    for (let i = 0; i < records.length; i++) {
-      if (records[i].isOutlier) outlierCount++;
-    }
+    const outlierCount = records.filter(r => r.isOutlier).length;
     const validCount = records.length - outlierCount;
 
     logContent += "---------------------------------------------------------\n";
@@ -3848,7 +3510,7 @@ export default function App() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    URL.revokeObjectURL(url);
   };
 
   const downloadUserGuide = () => {
@@ -3939,31 +3601,22 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
   const exportReport = (formatType: 'csv' | 'txt') => {
     if (!records.length) return;
 
-    if (formatType === 'csv') {
-      const CHUNK_LINES = 4000;
-      const chunks: BlobPart[] = [];
-      let lineBuf: string[] = [`Timestamp,${selectedSensor || 'Sensor Data'} (m),${selectedSensor || 'Sensor'} Filtered (m),Is Outlier`];
-      for (let i = 0; i < records.length; i++) {
-        const r = records[i];
-        lineBuf.push(`${formatUTC(r.timestamp, 'yyyy-MM-dd HH:mm:ss')},${r.raw},${r.filtered},${r.isOutlier}`);
-        if (lineBuf.length >= CHUNK_LINES) {
-          chunks.push(lineBuf.join('\n') + '\n');
-          lineBuf = [];
-        }
-      }
-      if (lineBuf.length > 0) chunks.push(lineBuf.join('\n'));
-      const blob = new Blob(chunks, { type: 'text/plain' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `tide_report_${fileName.split('.')[0]}.${formatType}`;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      return;
-    }
-
     let content = "";
-    {
+    if (formatType === 'csv') {
+      const lines = [`Timestamp,${selectedSensor || 'Sensor Data'} (m),${selectedSensor || 'Sensor'} Filtered (m),Is Outlier`];
+      
+      const formatTimestamp = (date: Date) => {
+          const utcTime = date.getTime() + date.getTimezoneOffset() * 60000;
+          const d = new Date(utcTime);
+          const pad = (n: number) => n.toString().padStart(2, '0');
+          return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+      };
+
+      records.forEach(r => {
+        lines.push(`${formatTimestamp(r.timestamp)},${r.raw},${r.filtered},${r.isOutlier}`);
+      });
+      content = lines.join('\n');
+    } else {
       // Use Stats from State
       const me = meVal !== null ? meVal : 0;
       const mae = maeVal !== null ? maeVal : 0;
@@ -4060,7 +3713,6 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
     link.href = url;
     link.download = `tide_report_${fileName.split('.')[0]}.${formatType}`;
     link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (
@@ -5273,16 +4925,14 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     let count = 0;
     let predSum = 0;
     let predCount = 0;
-    const sensorCache = validCache?.[selectedSensor];
     
-    for (let i = 0; i < records.length; i++) {
-        const r = records[i];
+    records.forEach((r: any, i: number) => {
         const timeMs = r.timestamp.getTime();
         if (zoomDomain) {
-            if (timeMs < zoomDomain.start || timeMs > zoomDomain.end) continue;
+            if (timeMs < zoomDomain.start || timeMs > zoomDomain.end) return;
         }
-        const v = sensorCache && i < sensorCache.length ? sensorCache[i] : NaN;
-        if (!isNaN(v)) {
+        const v = validCache?.[selectedSensor]?.[i]?.filtered;
+        if (typeof v === 'number' && !isNaN(v)) {
             sum += v;
             count++;
         }
@@ -5290,7 +4940,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
             predSum += r.predictedLevel;
             predCount++;
         }
-    }
+    });
 
     if (count > 0) {
         const msl = sum / count;
@@ -5309,15 +4959,13 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     const rangeEndMs = zoomDomain ? zoomDomain.end : records[records.length - 1].timestamp.getTime();
     const scopeLabel = isZoomed ? 'Bagian Grafik (Zoom In)' : 'Seluruh Data';
 
-    const sensorCache = validCache?.[selectedSensor];
     let obsSum = 0;
     let obsCount = 0;
     for (let i = 0; i < records.length; i++) {
       const r = records[i];
       const timeMs = r.timestamp.getTime();
       if (timeMs < rangeStartMs || timeMs > rangeEndMs) continue;
-      const cv = sensorCache && i < sensorCache.length ? sensorCache[i] : NaN;
-      const v = Number.isFinite(cv) ? cv : r.filtered;
+      const v = validCache?.[selectedSensor]?.[i]?.filtered ?? r.filtered;
       if (typeof v === 'number' && Number.isFinite(v)) {
         obsSum += v;
         obsCount++;
@@ -5439,20 +5087,19 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
       const yearRef = records[0].timestamp.getUTCFullYear();
       const baseTimeRef = Date.UTC(yearRef, 0, 1, 0, 0, 0);
 
-      const allValidTimes = new Float64Array(records.length);
-      const allValidVals = new Float64Array(records.length);
-      let validCnt = 0;
+      const allValidSamples: PrioritySegmentSample[] = [];
       for (let i = 0; i < records.length; i++) {
-        const cv = sensorCache && i < sensorCache.length ? sensorCache[i] : NaN;
-        const v = Number.isFinite(cv) ? cv : records[i].filtered;
+        const v = validCache?.[selectedSensor]?.[i]?.filtered ?? records[i].filtered;
         if (typeof v === 'number' && Number.isFinite(v)) {
-          allValidTimes[validCnt] = records[i].timestamp.getTime();
-          allValidVals[validCnt] = v;
-          validCnt++;
+          allValidSamples.push({
+            index: i,
+            timeMs: records[i].timestamp.getTime(),
+            value: v
+          });
         }
       }
 
-      if (validCnt === 0) {
+      if (allValidSamples.length === 0) {
         setFitResult({
           success: false,
           scopeLabel,
@@ -5462,27 +5109,25 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         return;
       }
 
-      const priority = selectPriorityContinuousTyped(allValidTimes, allValidVals, validCnt);
-      const activeTimes = priority.timeMs;
-      const activeVals = priority.values;
-      const activeLen = activeTimes.length;
+      const priority = selectPriorityContinuousData(allValidSamples);
+      const activeSamples = priority.samples;
       const startH = (priority.startMs - baseTimeRef) / 3600000;
       const endH = (priority.endMs - baseTimeRef) / 3600000;
       const midH = (startH + endH) / 2;
 
-      if (priority.durationHours >= 14 * 24 && activeLen >= 12) {
+      if (priority.durationHours >= 14 * 24 && activeSamples.length >= 12) {
         let sX = 0, sY = 0, sXY = 0, sX2 = 0;
-        for (let i = 0; i < activeLen; i++) {
-          const tH = (activeTimes[i] - baseTimeRef) / 3600000;
+        for (let i = 0; i < activeSamples.length; i++) {
+          const s = activeSamples[i];
+          const tH = (s.timeMs - baseTimeRef) / 3600000;
           const dH = priority.didPrioritize ? (tH - midH) : tH;
-          const val = activeVals[i];
           sX += dH;
-          sY += val;
-          sXY += dH * val;
+          sY += s.value;
+          sXY += dH * s.value;
           sX2 += dH * dH;
         }
-        const denom = activeLen * sX2 - sX * sX;
-        const roughSlope = denom !== 0 ? (activeLen * sXY - sX * sY) / denom : 0;
+        const denom = activeSamples.length * sX2 - sX * sX;
+        const roughSlope = denom !== 0 ? (activeSamples.length * sXY - sX * sY) / denom : 0;
 
         const rayleighFreq = 1.0 / Math.max(1, priority.durationHours);
         const priorityList = ['M2', 'S2', 'K1', 'O1', 'N2', 'K2', 'P1', 'M4', 'MS4', 'Q1', 'J1', '2N2', 'MU2', 'NU2', 'L2', 'T2', 'S4', 'M6', 'S6', 'MN4', 'MSf', 'Mf', 'Mm', 'Ssa', 'Sa', 'E2', 'La2', 'M3', 'M8', 'MKS2', 'MSqm', 'Mtm', 'N4', 'R2', 'S1'];
@@ -5490,7 +5135,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
           if (!priorityList.includes(k)) priorityList.push(k);
         });
 
-        const maxCompsAllowed = Math.max(1, Math.floor((activeLen - 3) / 4));
+        const maxCompsAllowed = Math.max(1, Math.floor((activeSamples.length - 3) / 4));
         const compsToFit: string[] = [];
         for (let i = 0; i < priorityList.length && compsToFit.length < maxCompsAllowed; i++) {
           const c = priorityList[i];
@@ -5505,20 +5150,18 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
           if (canAdd) compsToFit.push(c);
         }
 
-        const step = activeLen > 12000 ? Math.ceil(activeLen / 12000) : 1;
-        const fitCap = Math.ceil(activeLen / step);
-        const tFit = new Float64Array(fitCap);
-        const yFit = new Float64Array(fitCap);
-        let fPtr = 0;
-        for (let i = 0; i < activeLen; i += step) {
-          const tH = (activeTimes[i] - baseTimeRef) / 3600000;
+        const step = activeSamples.length > 12000 ? Math.ceil(activeSamples.length / 12000) : 1;
+        const tFit: number[] = [];
+        const yFit: number[] = [];
+        for (let i = 0; i < activeSamples.length; i += step) {
+          const s = activeSamples[i];
+          const tH = (s.timeMs - baseTimeRef) / 3600000;
           const dH = priority.didPrioritize ? (tH - midH) : tH;
-          tFit[fPtr] = tH;
-          yFit[fPtr] = activeVals[i] - roughSlope * dH;
-          fPtr++;
+          tFit.push(tH);
+          yFit.push(s.value - roughSlope * dH);
         }
 
-        const sol = solveLeastSquares(tFit, yFit, compsToFit, fPtr);
+        const sol = solveLeastSquares(tFit, yFit, compsToFit);
         const roughZ0 = Number.isFinite(sol[0]) ? sol[0] : priority.mean;
         const freqs = compsToFit.map(c => 2 * Math.PI * HARMONIC_FREQS[c].f);
         const ampsA = compsToFit.map((_, idx) => sol[1 + 2 * idx] || 0);
@@ -5921,9 +5564,8 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
       if (sName === selectedSensor) {
         return r.filtered ?? r.waterLevel;
       }
-      const vcArr = validCache?.[sName];
-      const v = vcArr && i < vcArr.length ? vcArr[i] : NaN;
-      if (!isNaN(v)) return v;
+      const v = validCache?.[sName]?.[i]?.filtered;
+      if (typeof v === 'number' && !isNaN(v)) return v;
       return r.allSamples?.[sName];
     }
     if (k.endsWith(' (Combined)')) {
@@ -6099,16 +5741,17 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     }).join(', ')})`;
   };
 
-  const streamValidData2Sql = (previewRows: number | undefined, onChunk: (chunk: string) => void): number => {
-    if (!records.length) return 0;
-
-    const sMs = dbExportStart ? new Date(dbExportStart + 'Z').getTime() : -Infinity;
-    const eMs = dbExportEnd ? new Date(dbExportEnd + 'Z').getTime() : Infinity;
-
-    let totalRowsCount = 0;
-    for (let i = 0; i < records.length; i++) {
-      const tMs = records[i].timestamp.getTime();
-      if (tMs >= sMs && tMs <= eMs) totalRowsCount++;
+  const generateValidData2SqlStatements = () => {
+    if (!records.length) return [];
+    
+    let exportEntries = records.map((r: any, originalIdx: number) => ({ r, originalIdx }));
+    if (dbExportStart) {
+      const sMs = new Date(dbExportStart + 'Z').getTime();
+      exportEntries = exportEntries.filter((item: any) => item.r.timestamp.getTime() >= sMs);
+    }
+    if (dbExportEnd) {
+      const eMs = new Date(dbExportEnd + 'Z').getTime();
+      exportEntries = exportEntries.filter((item: any) => item.r.timestamp.getTime() <= eMs);
     }
 
     const s1Key = selectedSensorKeys[0] || null;
@@ -6128,89 +5771,133 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     const cols = getActiveValidDataSchemaColumns();
     const colListSql = cols.map(c => `\`${c.Field}\``).join(', ');
 
-    const headerLines: string[] = [];
-    headerLines.push(`-- ========================================================`);
-    headerLines.push(`-- MySQL Dump Export for table: ${dbTargetTable}`);
-    headerLines.push(`-- Station: ${stId}${dbTargetTable === 'validdata' ? ` (recID prefix: ${stCode})` : ''}`);
-    headerLines.push(`-- Generated: ${nowUtcStr} UTC`);
-    headerLines.push(`-- Selected Sensor1: ${s1Key || '(NULL)'}`);
-    headerLines.push(`-- Selected Sensor2: ${s2Key || '(NULL)'}`);
-    headerLines.push(`-- Selected Sensor3: ${s3Key || '(NULL)'}`);
-    headerLines.push(`-- Selected combination: ${combKey || '(NULL)'}`);
-    headerLines.push(`-- Selected ${dbTargetTable === 'validdata' ? 'Intp' : 'Interpolation'}: ${interpKey || '(NULL)'}`);
-    headerLines.push(`-- Total records: ${totalRowsCount}`);
-    headerLines.push(`-- ========================================================\n`);
+    const statements: string[] = [];
+    const chunkSize = 250;
+    for (let c = 0; c < exportEntries.length; c += chunkSize) {
+      const chunk = exportEntries.slice(c, c + chunkSize);
+      const valueRows: string[] = [];
 
-    if (!previewRows) {
-      if (dbTargetTable === 'validdata') {
-        headerLines.push(`CREATE TABLE IF NOT EXISTS \`validdata\` (`);
-        const pkCol = cols.find(c => c.Key === 'PRI')?.Field || 'recID';
-        cols.forEach((col, i) => {
-          const nullStr = col.Null === 'NO' ? 'NOT NULL' : 'DEFAULT NULL';
-          const comma = i < cols.length - 1 || pkCol ? ',' : '';
-          headerLines.push(`  \`${col.Field}\` ${col.Type} ${nullStr}${comma}`);
-        });
-        headerLines.push(`  PRIMARY KEY (\`${pkCol}\`)`);
-        headerLines.push(`) ENGINE=MyISAM DEFAULT CHARSET=latin1;\n`);
-      } else {
-        headerLines.push(`CREATE TABLE IF NOT EXISTS \`validdata2\` (`);
-        headerLines.push(`  \`RecId\` bigint(20) NOT NULL,`);
-        headerLines.push(`  \`StationId\` varchar(10) NOT NULL,`);
-        headerLines.push(`  \`TimeStamp\` datetime NOT NULL,`);
-        headerLines.push(`  \`combination\` float DEFAULT NULL,`);
-        headerLines.push(`  \`Interpolation\` float DEFAULT NULL,`);
-        headerLines.push(`  \`Sensor1\` float DEFAULT NULL,`);
-        headerLines.push(`  \`Sensor2\` float DEFAULT NULL,`);
-        headerLines.push(`  \`Sensor3\` float DEFAULT NULL,`);
-        headerLines.push(`  \`Source\` varchar(20) DEFAULT NULL,`);
-        headerLines.push(`  \`Operator\` varchar(20) DEFAULT NULL,`);
-        headerLines.push(`  \`Remark\` text,`);
-        headerLines.push(`  PRIMARY KEY (\`RecId\`)`);
-        headerLines.push(`) ENGINE=MyISAM DEFAULT CHARSET=latin1;\n`);
-      }
-    }
-    onChunk(headerLines.join('\n') + '\n');
+      chunk.forEach((item: any) => {
+        valueRows.push(
+          buildRowSqlForTable(
+            item.r, item.originalIdx, cols, stId, stCode, nowUtcStr,
+            sourceStr, operatorStr, remarkStr,
+            s1Key, s2Key, s3Key, combKey, interpKey
+          )
+        );
+      });
 
-    const chunkSize = previewRows ? previewRows : 250;
-    let valueRows: string[] = [];
-    let emittedRows = 0;
-
-    for (let i = 0; i < records.length; i++) {
-      const r = records[i];
-      const tMs = r.timestamp.getTime();
-      if (tMs < sMs || tMs > eMs) continue;
-
-      valueRows.push(
-        buildRowSqlForTable(
-          r, i, cols, stId, stCode, nowUtcStr,
-          sourceStr, operatorStr, remarkStr,
-          s1Key, s2Key, s3Key, combKey, interpKey
-        )
-      );
-      emittedRows++;
-
-      if (valueRows.length >= chunkSize || (previewRows && emittedRows >= previewRows)) {
-        onChunk(`${verb} INTO \`${dbTargetTable}\` (${colListSql}) VALUES\n  ${valueRows.join(',\n  ')};\n`);
-        valueRows = [];
-        if (previewRows && emittedRows >= previewRows) break;
+      if (valueRows.length > 0) {
+        statements.push(`${verb} INTO \`${dbTargetTable}\` (${colListSql}) VALUES\n  ${valueRows.join(',\n  ')}`);
       }
     }
 
-    if (valueRows.length > 0) {
-      onChunk(`${verb} INTO \`${dbTargetTable}\` (${colListSql}) VALUES\n  ${valueRows.join(',\n  ')};\n`);
-    }
-
-    if (previewRows && totalRowsCount > previewRows) {
-      onChunk(`\n-- ... (${totalRowsCount - previewRows} baris lainnya akan disertakan pada file ekspor .sql)`);
-    }
-
-    return totalRowsCount;
+    return statements;
   };
 
   const generateValidData2Sql = (previewRows?: number) => {
-    const parts: string[] = [];
-    streamValidData2Sql(previewRows, (chunk) => parts.push(chunk));
-    return parts.join('');
+    if (!records.length) return '';
+    
+    let exportEntries = records.map((r: any, originalIdx: number) => ({ r, originalIdx }));
+    if (dbExportStart) {
+      const sMs = new Date(dbExportStart + 'Z').getTime();
+      exportEntries = exportEntries.filter((item: any) => item.r.timestamp.getTime() >= sMs);
+    }
+    if (dbExportEnd) {
+      const eMs = new Date(dbExportEnd + 'Z').getTime();
+      exportEntries = exportEntries.filter((item: any) => item.r.timestamp.getTime() <= eMs);
+    }
+
+    const totalRowsCount = exportEntries.length;
+    if (previewRows) {
+      exportEntries = exportEntries.slice(0, previewRows);
+    }
+
+    const s1Key = selectedSensorKeys[0] || null;
+    const s2Key = selectedSensorKeys[1] || null;
+    const s3Key = selectedSensorKeys[2] || null;
+    const combKey = selectedCombinedKeys[0] || null;
+    const interpKey = selectedInterpolatedKeys[0] || null;
+
+    const stId = (dbStationId || resolveDefaultStationId()).slice(0, 10).replace(/'/g, "''");
+    const stCode = extractStationNumericCode(stId);
+    const nowUtcStr = formatUTC(new Date(), 'yyyy-MM-dd HH:mm:ss');
+    const sourceStr = (dbSource || 'TideTool').slice(0, 20).replace(/'/g, "''");
+    const operatorStr = (dbOperator || 'BIG').slice(0, 20).replace(/'/g, "''");
+    const remarkStr = (dbRemark || `Exported from Tide Tools on ${nowUtcStr}`).replace(/'/g, "''");
+
+    const verb = dbSqlMode === 'REPLACE' ? 'REPLACE' : (dbSqlMode === 'INSERT_IGNORE' ? 'INSERT IGNORE' : 'INSERT');
+    const cols = getActiveValidDataSchemaColumns();
+    const colListSql = cols.map(c => `\`${c.Field}\``).join(', ');
+
+    const lines: string[] = [];
+    lines.push(`-- ========================================================`);
+    lines.push(`-- MySQL Dump Export for table: ${dbTargetTable}`);
+    lines.push(`-- Station: ${stId}${dbTargetTable === 'validdata' ? ` (recID prefix: ${stCode})` : ''}`);
+    lines.push(`-- Generated: ${nowUtcStr} UTC`);
+    lines.push(`-- Selected Sensor1: ${s1Key || '(NULL)'}`);
+    lines.push(`-- Selected Sensor2: ${s2Key || '(NULL)'}`);
+    lines.push(`-- Selected Sensor3: ${s3Key || '(NULL)'}`);
+    lines.push(`-- Selected combination: ${combKey || '(NULL)'}`);
+    lines.push(`-- Selected ${dbTargetTable === 'validdata' ? 'Intp' : 'Interpolation'}: ${interpKey || '(NULL)'}`);
+    lines.push(`-- Total records: ${totalRowsCount}`);
+    lines.push(`-- ========================================================\n`);
+    
+    if (!previewRows) {
+      if (dbTargetTable === 'validdata') {
+        lines.push(`CREATE TABLE IF NOT EXISTS \`validdata\` (`);
+        cols.forEach((col, i) => {
+          const nullStr = col.Null === 'NO' ? 'NOT NULL' : 'DEFAULT NULL';
+          const pkCol = cols.find(c => c.Key === 'PRI')?.Field || 'recID';
+          const comma = i < cols.length - 1 || pkCol ? ',' : '';
+          lines.push(`  \`${col.Field}\` ${col.Type} ${nullStr}${comma}`);
+        });
+        const pkCol = cols.find(c => c.Key === 'PRI')?.Field || 'recID';
+        lines.push(`  PRIMARY KEY (\`${pkCol}\`)`);
+        lines.push(`) ENGINE=MyISAM DEFAULT CHARSET=latin1;\n`);
+      } else {
+        lines.push(`CREATE TABLE IF NOT EXISTS \`validdata2\` (`);
+        lines.push(`  \`RecId\` bigint(20) NOT NULL,`);
+        lines.push(`  \`StationId\` varchar(10) NOT NULL,`);
+        lines.push(`  \`TimeStamp\` datetime NOT NULL,`);
+        lines.push(`  \`combination\` float DEFAULT NULL,`);
+        lines.push(`  \`Interpolation\` float DEFAULT NULL,`);
+        lines.push(`  \`Sensor1\` float DEFAULT NULL,`);
+        lines.push(`  \`Sensor2\` float DEFAULT NULL,`);
+        lines.push(`  \`Sensor3\` float DEFAULT NULL,`);
+        lines.push(`  \`Source\` varchar(20) DEFAULT NULL,`);
+        lines.push(`  \`Operator\` varchar(20) DEFAULT NULL,`);
+        lines.push(`  \`Remark\` text,`);
+        lines.push(`  PRIMARY KEY (\`RecId\`)`);
+        lines.push(`) ENGINE=MyISAM DEFAULT CHARSET=latin1;\n`);
+      }
+    }
+
+    const chunkSize = previewRows ? previewRows : 250;
+    for (let c = 0; c < exportEntries.length; c += chunkSize) {
+      const chunk = exportEntries.slice(c, c + chunkSize);
+      const valueRows: string[] = [];
+
+      chunk.forEach((item: any) => {
+        valueRows.push(
+          buildRowSqlForTable(
+            item.r, item.originalIdx, cols, stId, stCode, nowUtcStr,
+            sourceStr, operatorStr, remarkStr,
+            s1Key, s2Key, s3Key, combKey, interpKey
+          )
+        );
+      });
+
+      if (valueRows.length > 0) {
+        lines.push(`${verb} INTO \`${dbTargetTable}\` (${colListSql}) VALUES\n  ${valueRows.join(',\n  ')};`);
+      }
+    }
+
+    if (previewRows && totalRowsCount > previewRows) {
+      lines.push(`\n-- ... (${totalRowsCount - previewRows} baris lainnya akan disertakan pada file ekspor .sql)`);
+    }
+
+    return lines.join('\n');
   };
 
   const handleDownloadDbSql = () => {
@@ -6218,9 +5905,8 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
       setDbValidationMsg(`Pilih minimal satu data sensor, combined, atau interpolated untuk diekspor ke ${dbTargetTable}.`);
       return;
     }
-    const chunks: BlobPart[] = [];
-    streamValidData2Sql(undefined, (chunk) => chunks.push(chunk));
-    const blob = new Blob(chunks, { type: 'text/sql;charset=utf-8;' });
+    const sqlContent = generateValidData2Sql();
+    const blob = new Blob([sqlContent], { type: 'text/sql;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
@@ -6229,7 +5915,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    URL.revokeObjectURL(url);
   };
 
   const handleCopyDbSql = () => {
@@ -6258,43 +5944,25 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     setDbValidationMsg('');
 
     try {
-      const sMs = dbExportStart ? new Date(dbExportStart + 'Z').getTime() : -Infinity;
-      const eMs = dbExportEnd ? new Date(dbExportEnd + 'Z').getTime() : Infinity;
+      const sqlStatements = generateValidData2SqlStatements();
+      if (sqlStatements.length === 0) {
+        setDbValidationMsg('Tidak ada baris data yang memenuhi kriteria filter rentang waktu untuk diekspor.');
+        setIsDirectExporting(false);
+        return;
+      }
 
-      const s1Key = selectedSensorKeys[0] || null;
-      const s2Key = selectedSensorKeys[1] || null;
-      const s3Key = selectedSensorKeys[2] || null;
-      const combKey = selectedCombinedKeys[0] || null;
-      const interpKey = selectedInterpolatedKeys[0] || null;
-
-      const stId = (dbStationId || resolveDefaultStationId()).slice(0, 10).replace(/'/g, "''");
-      const stCode = extractStationNumericCode(stId);
-      const nowUtcStr = formatUTC(new Date(), 'yyyy-MM-dd HH:mm:ss');
-      const sourceStr = (dbSource || 'TideTool').slice(0, 20).replace(/'/g, "''");
-      const operatorStr = (dbOperator || 'BIG').slice(0, 20).replace(/'/g, "''");
-      const remarkStr = (dbRemark || `Exported from Tide Tools on ${nowUtcStr}`).replace(/'/g, "''");
-
-      const verb = dbSqlMode === 'REPLACE' ? 'REPLACE' : (dbSqlMode === 'INSERT_IGNORE' ? 'INSERT IGNORE' : 'INSERT');
-      const cols = getActiveValidDataSchemaColumns();
-      const colListSql = cols.map(c => `\`${c.Field}\``).join(', ');
-
-      const ROWS_PER_STMT = 250;
-      const STMTS_PER_BATCH = 20;
-      let batchStmts: string[] = [];
-      let valueRows: string[] = [];
-      let totalCount = 0;
-      let batchIndex = 0;
+      const batchSize = 20;
       let lastServerMsg = '';
-
-      const sendBatch = async (stmts: string[], isFirst: boolean) => {
+      for (let i = 0; i < sqlStatements.length; i += batchSize) {
+        const batch = sqlStatements.slice(i, i + batchSize);
         const res = await fetch('/api/db/export-validdata2', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             ...buildSessionPayload(creds),
             targetTable: dbTargetTable,
-            autoCreateTable: isFirst,
-            sqlStatements: stmts
+            autoCreateTable: i === 0,
+            sqlStatements: batch
           })
         });
 
@@ -6309,50 +5977,25 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         }
 
         if (!res.ok || !data.success) {
-          throw new Error(data?.error || `Gagal mengekspor data ke database MySQL (HTTP ${res.status}).`);
+          setDirectExportError(data?.error || `Gagal mengekspor data ke database MySQL (HTTP ${res.status}).`);
+          return;
         }
         if (data?.message) lastServerMsg = data.message;
-      };
+      }
 
-      for (let i = 0; i < records.length; i++) {
-        const r = records[i];
-        const tMs = r.timestamp.getTime();
-        if (tMs < sMs || tMs > eMs) continue;
-
-        totalCount++;
-        valueRows.push(
-          buildRowSqlForTable(
-            r, i, cols, stId, stCode, nowUtcStr,
-            sourceStr, operatorStr, remarkStr,
-            s1Key, s2Key, s3Key, combKey, interpKey
-          )
-        );
-
-        if (valueRows.length >= ROWS_PER_STMT) {
-          batchStmts.push(`${verb} INTO \`${dbTargetTable}\` (${colListSql}) VALUES\n  ${valueRows.join(',\n  ')}`);
-          valueRows = [];
-          if (batchStmts.length >= STMTS_PER_BATCH) {
-            await sendBatch(batchStmts, batchIndex === 0);
-            batchStmts = [];
-            batchIndex++;
-          }
+      let totalCount = records.length;
+      if (dbExportStart || dbExportEnd) {
+        let filtered = records;
+        if (dbExportStart) {
+          const sMs = new Date(dbExportStart + 'Z').getTime();
+          filtered = filtered.filter((r: any) => r.timestamp.getTime() >= sMs);
         }
+        if (dbExportEnd) {
+          const eMs = new Date(dbExportEnd + 'Z').getTime();
+          filtered = filtered.filter((r: any) => r.timestamp.getTime() <= eMs);
+        }
+        totalCount = filtered.length;
       }
-
-      if (valueRows.length > 0) {
-        batchStmts.push(`${verb} INTO \`${dbTargetTable}\` (${colListSql}) VALUES\n  ${valueRows.join(',\n  ')}`);
-        valueRows = [];
-      }
-      if (batchStmts.length > 0) {
-        await sendBatch(batchStmts, batchIndex === 0);
-        batchStmts = [];
-      }
-
-      if (totalCount === 0) {
-        setDbValidationMsg('Tidak ada baris data yang memenuhi kriteria filter rentang waktu untuk diekspor.');
-        return;
-      }
-
       setDirectExportSuccess(
         `Berhasil mengekspor ${totalCount.toLocaleString()} baris data ke tabel ${dbTargetTable}` +
         (creds.host ? ` (Server: ${creds.host})` : '!')
@@ -6412,8 +6055,6 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     const maxPoints = 2000;
     const step = count > maxPoints ? Math.ceil(count / maxPoints) : 1;
     const t0 = records[0].timestamp.getTime();
-    const approxDtMs = records.length > 1 ? Math.max(1000, records[1].timestamp.getTime() - t0) : 60000;
-    const maxBucketSpanMs = approxDtMs * step * 2.5;
     const checkCombined = !!combinationSettings?.enabled;
     const checkInterpolated = !!interpolationSettings?.enabled;
     
@@ -6441,11 +6082,9 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
 
         if (missingSensors.length > 0 || needRaw || needFiltered || needCombined || needInterpolated) {
           const remainingSensors = new Set(missingSensors);
-          const bucketStartMs = r.timestamp.getTime();
           for (let k = i + 1; k <= bEnd; k++) {
             const cand = records[k];
             if (!cand) continue;
-            if (cand.timestamp.getTime() - bucketStartMs > maxBucketSpanMs) break;
             if (needRaw && typeof cand.raw === 'number' && Number.isFinite(cand.raw)) {
               mergedRaw = cand.raw;
               needRaw = false;
@@ -8106,11 +7745,9 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                                                 dataKey={(d: any) => {
                                                     if (!validCache) return null;
                                                     const idx = d.originalIndex;
-                                                    const arr1 = validCache[s1];
-                                                    const arr2 = validCache[s2];
-                                                    const v1 = arr1 && idx < arr1.length ? arr1[idx] : NaN;
-                                                    const v2 = arr2 && idx < arr2.length ? arr2[idx] : NaN;
-                                                    if (!isNaN(v1) && !isNaN(v2)) {
+                                                    const v1 = validCache[s1]?.[idx]?.filtered;
+                                                    const v2 = validCache[s2]?.[idx]?.filtered;
+                                                    if (typeof v1 === 'number' && !isNaN(v1) && typeof v2 === 'number' && !isNaN(v2)) {
                                                         return v1 - v2;
                                                     }
                                                     return null;
@@ -9777,8 +9414,6 @@ function PredictionView({ predictions, startDate, endDate, setStartDate, setEndD
   };
 
   const displayPredsRaw = useMemo(() => {
-    if (!predictions.length) return [];
-    if (typeof predictions[0]?.timeMs === 'number') return predictions;
     return predictions.map((p: any) => {
         const { timestamp, ...rest } = p;
         return {

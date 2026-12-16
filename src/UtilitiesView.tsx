@@ -8,22 +8,7 @@ export default function UtilitiesView() {
     const [mergeFiles, setMergeFiles] = useState<File[]>([]);
     const [converting, setConverting] = useState(false);
     const [merging, setMerging] = useState(false);
-    const [results, setResults] = useState<{ name: string, content: string | Blob }[]>([]);
-
-    const triggerResultDownload = (res: { name: string, content: string | Blob }) => {
-        if (res.content instanceof Blob) {
-            const url = URL.createObjectURL(res.content);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = res.name;
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
-        } else {
-            download(res.content, res.name, "text/plain");
-        }
-    };
+    const [results, setResults] = useState<{ name: string, content: string }[]>([]);
 
     const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
         if (e.target.files) {
@@ -40,80 +25,29 @@ export default function UtilitiesView() {
     const mergeHydrasFiles = async () => {
         if (mergeFiles.length === 0) return;
         setMerging(true);
-
+        
         const allEntries: { ts: number, line: string }[] = [];
-        const CHUNK_SIZE = 4 * 1024 * 1024;
 
         for (const file of mergeFiles) {
             try {
-                let carry = '';
-                for (let offset = 0; offset < file.size; offset += CHUNK_SIZE) {
-                    const chunkText = await file.slice(offset, offset + CHUNK_SIZE).text();
-                    const combined = carry + chunkText;
-                    const len = combined.length;
-                    let lineStart = 0;
+                const text = await file.text();
+                const lines = text.split(/\r?\n/);
+                for (const line of lines) {
+                    if (!line.trim()) continue;
+                    // Format: DD/MM/YYYY HH:mm:ss\tValue
+                    const parts = line.split('\t');
+                    if (parts.length < 2) continue;
+                    
+                    const dateTimeStr = parts[0];
+                    const [datePart, timePart] = dateTimeStr.split(' ');
+                    if (!datePart || !timePart) continue;
 
-                    while (lineStart < len) {
-                        const nlIdx = combined.indexOf('\n', lineStart);
-                        if (nlIdx === -1) {
-                            carry = combined.slice(lineStart);
-                            break;
-                        }
-                        const lineEnd = (nlIdx > lineStart && combined.charCodeAt(nlIdx - 1) === 13) ? nlIdx - 1 : nlIdx;
-                        const trimmed = combined.slice(lineStart, lineEnd).trim();
-                        lineStart = nlIdx + 1;
-                        if (!trimmed) continue;
-
-                        const tabIdx = trimmed.indexOf('\t');
-                        if (tabIdx === -1) continue;
-                        const dateTimeStr = trimmed.slice(0, tabIdx);
-                        const spaceIdx = dateTimeStr.indexOf(' ');
-                        if (spaceIdx === -1) continue;
-                        const datePart = dateTimeStr.slice(0, spaceIdx);
-                        const timePart = dateTimeStr.slice(spaceIdx + 1);
-                        const dParts = datePart.split('/');
-                        const tParts = timePart.split(':');
-                        if (dParts.length !== 3 || tParts.length < 2) continue;
-
-                        const ts = new Date(
-                            Number(dParts[2]),
-                            Number(dParts[1]) - 1,
-                            Number(dParts[0]),
-                            Number(tParts[0]),
-                            Number(tParts[1]),
-                            Number(tParts[2] || 0)
-                        ).getTime();
-                        if (!isNaN(ts)) {
-                            allEntries.push({ ts, line: trimmed });
-                        }
-                    }
-                    if (lineStart >= len) carry = '';
-                    await new Promise<void>(resolve => setTimeout(resolve, 0));
-                }
-
-                const lastTrimmed = carry.trim();
-                if (lastTrimmed) {
-                    const tabIdx = lastTrimmed.indexOf('\t');
-                    if (tabIdx !== -1) {
-                        const dateTimeStr = lastTrimmed.slice(0, tabIdx);
-                        const spaceIdx = dateTimeStr.indexOf(' ');
-                        if (spaceIdx !== -1) {
-                            const dParts = dateTimeStr.slice(0, spaceIdx).split('/');
-                            const tParts = dateTimeStr.slice(spaceIdx + 1).split(':');
-                            if (dParts.length === 3 && tParts.length >= 2) {
-                                const ts = new Date(
-                                    Number(dParts[2]),
-                                    Number(dParts[1]) - 1,
-                                    Number(dParts[0]),
-                                    Number(tParts[0]),
-                                    Number(tParts[1]),
-                                    Number(tParts[2] || 0)
-                                ).getTime();
-                                if (!isNaN(ts)) {
-                                    allEntries.push({ ts, line: lastTrimmed });
-                                }
-                            }
-                        }
+                    const [d, m, y] = datePart.split('/').map(Number);
+                    const [h, min, s] = timePart.split(':').map(Number);
+                    
+                    const date = new Date(y, m - 1, d, h, min, s);
+                    if (!isNaN(date.getTime())) {
+                        allEntries.push({ ts: date.getTime(), line: line.trim() });
                     }
                 }
             } catch (err) {
@@ -121,34 +55,22 @@ export default function UtilitiesView() {
             }
         }
 
-        if (allEntries.length > 0) {
-            allEntries.sort((a, b) => a.ts - b.ts);
-            const blobParts: string[] = [];
-            let linesChunk: string[] = [];
-            const total = allEntries.length;
-            for (let i = 0; i < total; i++) {
-                linesChunk.push(i < total - 1 ? `${allEntries[i].line}\n` : allEntries[i].line);
-                allEntries[i] = null as any;
-                if (linesChunk.length >= 4000) {
-                    blobParts.push(linesChunk.join(''));
-                    linesChunk = [];
-                }
-            }
-            if (linesChunk.length > 0) {
-                blobParts.push(linesChunk.join(''));
-            }
-            const outputBlob = new Blob(blobParts, { type: 'text/plain' });
-            const outputName = "merged_hydras_" + new Date().getTime() + ".txt";
-            setResults(prev => [...prev, { name: outputName, content: outputBlob }]);
-        }
+        // Sort by timestamp
+        allEntries.sort((a, b) => a.ts - b.ts);
 
+        const output = allEntries.map(e => e.line).join('\n');
+        if (output) {
+            const outputName = "merged_hydras_" + new Date().getTime() + ".txt";
+            setResults(prev => [...prev, { name: outputName, content: output }]);
+        }
+        
         setMerging(false);
     };
 
     const convertTogaToHydras = async () => {
         if (files.length === 0) return;
         setConverting(true);
-        const newResults: { name: string, content: string | Blob }[] = [];
+        const newResults: { name: string, content: string }[] = [];
 
         for (const file of files) {
             try {
@@ -167,21 +89,19 @@ export default function UtilitiesView() {
                     continue;
                 }
 
-                const blobParts: string[] = [];
-                let linesChunk: string[] = [];
-                let hasAnyLine = false;
+                let output = "";
                 // Data lines start from index 2
                 for (let i = 2; i < lines.length; i++) {
                     const line = lines[i];
                     if (!line.trim()) continue;
 
                     const dayOrig = i - 1; // Row 3 is Day 1
-
+                    
                     // Parse 24 hourly values
                     for (let hourOrig = 0; hourOrig < 24; hourOrig++) {
                         const start = hourOrig * 4;
                         const chunk = line.substring(start, start + 4).trim();
-
+                        
                         let value: number | null = null;
                         if (chunk === "." || !chunk || chunk.includes(".")) {
                             const valStr = chunk.replace(".", "").trim();
@@ -193,7 +113,12 @@ export default function UtilitiesView() {
                         }
 
                         if (value !== null && !isNaN(value)) {
+                            // Create a date object in the source timezone
+                            // We treat the input as local, then shift it to UTC if needed
                             const date = new Date(yearOrig, monthOrig - 1, dayOrig, hourOrig, 0, 0);
+                            
+                            // Subtract timezone to get UTC
+                            // Example: If source is UTC+7, we subtract 7 hours to get UTC+0
                             date.setHours(date.getHours() - sourceTimezone);
 
                             const d = date.getDate().toString().padStart(2, '0');
@@ -201,23 +126,15 @@ export default function UtilitiesView() {
                             const y = date.getFullYear();
                             const h = date.getHours().toString().padStart(2, '0');
                             const timeStr = `${h}:00:00`;
-
-                            linesChunk.push(`${d}/${m}/${y} ${timeStr}\t${value}\n`);
-                            hasAnyLine = true;
-                            if (linesChunk.length >= 4000) {
-                                blobParts.push(linesChunk.join(''));
-                                linesChunk = [];
-                            }
+                            
+                            output += `${d}/${m}/${y} ${timeStr}\t${value}\n`;
                         }
                     }
                 }
-                if (linesChunk.length > 0) {
-                    blobParts.push(linesChunk.join(''));
-                }
 
-                if (hasAnyLine) {
+                if (output) {
                     const outputName = file.name.replace(/\.[^/.]+$/, "") + "_hydras.txt";
-                    newResults.push({ name: outputName, content: new Blob(blobParts, { type: 'text/plain' }) });
+                    newResults.push({ name: outputName, content: output });
                 }
             } catch (err) {
                 console.error("Error converting file:", file.name, err);
@@ -230,7 +147,7 @@ export default function UtilitiesView() {
 
     const downloadAll = () => {
         results.forEach(res => {
-            triggerResultDownload(res);
+            download(res.content, res.name, "text/plain");
         });
     };
 
@@ -404,7 +321,7 @@ export default function UtilitiesView() {
                                             <span className="text-[11px] font-bold text-slate-600 truncate max-w-[150px]">{res.name}</span>
                                         </div>
                                         <button 
-                                            onClick={() => triggerResultDownload(res)}
+                                            onClick={() => download(res.content, res.name, "text/plain")}
                                             className="p-2 bg-white text-emerald-600 rounded-lg border border-emerald-100 shadow-sm hover:bg-emerald-600 hover:text-white transition-all opacity-0 group-hover:opacity-100"
                                         >
                                             <Download size={14} />
