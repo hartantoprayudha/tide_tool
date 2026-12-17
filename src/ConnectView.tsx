@@ -135,7 +135,7 @@ export default function ConnectView({
   onStationMetaLoaded,
   onConnectionChange
 }: { 
-  onDataLoaded: (data: any[], selectedSensorName?: string, options?: { excludeGeneralOutlier?: boolean }) => void, 
+  onDataLoaded: (data: any[], selectedSensorName?: string, options?: { excludeGeneralOutlier?: boolean; sqlQuery?: string }) => void, 
   onStationMetaLoaded: (name: string, lat: string, lon: string, stationId?: string) => void,
   onConnectionChange?: (isConnected: boolean, creds: { host: string, port: string, user?: string, password?: string, database?: string }) => void
 }) {
@@ -543,6 +543,7 @@ export default function ConnectView({
     const queryOverride = (isCustomQuery && customQueryText.trim())
       ? customQueryText.trim()
       : undefined;
+    const executedSqlQuery = queryOverride || currentValidDataQuery;
 
     if (!queryOverride && (intervalValidationError || (parsedIntervalMinutes !== 1 && targetMinuteValidationError) || columnsValidationError)) {
       setError(intervalValidationError || targetMinuteValidationError || columnsValidationError);
@@ -766,7 +767,7 @@ export default function ConnectView({
         
         setFetchProgress(100);
         setFetchStage('Menampilkan grafik di Dashboard...');
-        onDataLoaded(mappedData, preferredSensor, { excludeGeneralOutlier });
+        onDataLoaded(mappedData, preferredSensor, { excludeGeneralOutlier, sqlQuery: executedSqlQuery });
 
       } else {
         const errMsg = data.error || 'Gagal terhubung ke database.';

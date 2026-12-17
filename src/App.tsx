@@ -1281,6 +1281,7 @@ export default function App() {
   const [autoDiagnostics, setAutoDiagnostics] = useState<{ rayleighPassed: number, totalTested: number, snrPassed: number } | null>(null);
   const [chartTitle, setChartTitle] = useState("");
   const [sessionDbCreds, setSessionDbCreds] = useState<any>(null);
+  const [fetchedSqlQuery, setFetchedSqlQuery] = useState<string | null>(null);
   const [dashboardViewState, setDashboardViewState] = useState<DashboardViewState>(createDefaultDashboardViewState);
   const [predictionViewState, setPredictionViewState] = useState<PredictionViewState>(createDefaultPredictionViewState);
 
@@ -3072,6 +3073,7 @@ export default function App() {
         setVisibleSensors(detectedSensors);
         const initialSensor = detectedSensors.length > 0 ? detectedSensors[0] : '';
         setSelectedSensor(initialSensor);
+        setFetchedSqlQuery(null);
         setRawData(mergedData);
         setModifiers([]); // Reset modifiers on new file load
         setIsFullAnalysisRun(false);
@@ -4091,6 +4093,7 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                         : (columns[0] || "");
                       const shouldExcludeGeneralOutliers = options?.excludeGeneralOutlier ?? false;
                       setExcludeGeneralOutlier(shouldExcludeGeneralOutliers);
+                      setFetchedSqlQuery(options?.sqlQuery || null);
                       setRawData(data);
                       setAvailableSensors(columns);
                       if (initialSensor) {
@@ -4153,6 +4156,7 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                     title={chartTitle}
                     stationId={stationId}
                     sessionDbCreds={sessionDbCreds}
+                    fetchedSqlQuery={fetchedSqlQuery}
                     availableSensors={availableSensors}
                     selectedSensor={selectedSensor}
                     onNavigateToConnect={() => setActiveTab('connect')}
@@ -4788,7 +4792,7 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
 
 // --- SUB-VIEWS ---
 
-function DashboardView({ records, z0, trend, datums, harmonicResults, predictions, useTrendInPrediction, title, stationId, sessionDbCreds, availableSensors, selectedSensor, onSelectSensor, onNavigateToValidate, onNavigateToConnect, rawData, validCache, runAnalysis, setRecords, visibleSensors, setVisibleSensors, modifiers, setModifiers, verticalOffset, setVerticalOffset, timeOffset, setTimeOffset, onReset, isDeTiding, setIsDeTiding, combinationSettings, setCombinationSettings, setShowCombinationModal, interpolationSettings, setInterpolationSettings, runInterpolation, viewState, setViewState }: any) {
+function DashboardView({ records, z0, trend, datums, harmonicResults, predictions, useTrendInPrediction, title, stationId, sessionDbCreds, fetchedSqlQuery, availableSensors, selectedSensor, onSelectSensor, onNavigateToValidate, onNavigateToConnect, rawData, validCache, runAnalysis, setRecords, visibleSensors, setVisibleSensors, modifiers, setModifiers, verticalOffset, setVerticalOffset, timeOffset, setTimeOffset, onReset, isDeTiding, setIsDeTiding, combinationSettings, setCombinationSettings, setShowCombinationModal, interpolationSettings, setInterpolationSettings, runInterpolation, viewState, setViewState }: any) {
   const {
     isControlsOpen,
     hiddenLines,
@@ -4855,6 +4859,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
   const setDbExportEnd = setField('dbExportEnd');
 
   const [isExporting, setIsExporting] = useState(false);
+  const [copiedDbQuery, setCopiedDbQuery] = useState(false);
   const chartRef = useRef<HTMLDivElement>(null);
   const [contextMenu, setContextMenu] = useState<{ x: number, y: number } | null>(null);
   const chartScrollRef = useRef<HTMLDivElement>(null);
@@ -7112,6 +7117,35 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
             <button onClick={() => handleDownload('pdf')} className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-semibold rounded-lg flex items-center gap-1 transition-colors"><Download size={14} /> PDF</button>
           </div>
         </div>
+
+        {/* SQL Query Syntax Info Banner (when data was fetched from Database via Connect) */}
+        {fetchedSqlQuery && (
+          <div className="mb-3 px-3.5 py-2.5 bg-slate-900 rounded-xl border border-slate-800 text-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-xs export-exclude">
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-sky-500/15 border border-sky-500/30 text-sky-300 text-[10px] font-bold uppercase tracking-wider shrink-0 mt-0.5">
+                <Database size={11} />
+                SQL Query
+              </span>
+              <code className="font-mono text-[11px] text-sky-200 break-all leading-relaxed select-all">
+                {fetchedSqlQuery}
+              </code>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard.writeText(fetchedSqlQuery).then(() => {
+                  setCopiedDbQuery(true);
+                  setTimeout(() => setCopiedDbQuery(false), 2000);
+                }).catch(() => {});
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-[10px] font-bold shrink-0 self-end sm:self-center transition-colors cursor-pointer"
+              title="Salin syntax SQL query"
+            >
+              {copiedDbQuery ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+              <span>{copiedDbQuery ? 'Tersalin' : 'Salin SQL'}</span>
+            </button>
+          </div>
+        )}
 
         {/* Interactive Sensor & Line Toggle Bar on Dashboard Chart */}
         <div className="mb-4 pb-3 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3 export-exclude bg-slate-50/70 p-3 rounded-xl border">
