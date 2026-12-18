@@ -418,14 +418,16 @@ function sanitizeRowForGeneralOutliersInPlace(row: any, waterCols: string[]): bo
         const stCode = getStationCode(station).replace(/[^a-zA-Z0-9_-]/g, '') || '20';
         const startDigits = formatTo14Digits(startDate, false);
         const endDigits = formatTo14Digits(endDate, true);
-        const startRecId = `${stCode}${startDigits}`;
-        const endRecId = `${stCode}${endDigits}`;
+        const rawStartRecId = `${stCode}${startDigits}`;
+        const rawEndRecId = `${stCode}${endDigits}`;
+        const [startRecId, endRecId] = rawStartRecId <= rawEndRecId ? [rawStartRecId, rawEndRecId] : [rawEndRecId, rawStartRecId];
 
         if (hasSecondRange) {
           const startDigits2 = formatTo14Digits(startDate2, false);
           const endDigits2 = formatTo14Digits(endDate2, true);
-          const startRecId2 = `${stCode}${startDigits2}`;
-          const endRecId2 = `${stCode}${endDigits2}`;
+          const rawStartRecId2 = `${stCode}${startDigits2}`;
+          const rawEndRecId2 = `${stCode}${endDigits2}`;
+          const [startRecId2, endRecId2] = rawStartRecId2 <= rawEndRecId2 ? [rawStartRecId2, rawEndRecId2] : [rawEndRecId2, rawStartRecId2];
           recIdWhereClause = '((recID BETWEEN ? AND ?) OR (recID BETWEEN ? AND ?))';
           params.push(startRecId, endRecId, startRecId2, endRecId2);
         } else {
