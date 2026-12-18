@@ -109,6 +109,7 @@ interface TideRecord {
   isOutlier: boolean;
   predictedLevel?: number;
   allSamples?: Record<string, number>;
+  outlierSamples?: Record<string, number>;
   stlTrendVal?: number;
   ssaTrendVal?: number;
   robustStlTrendVal?: number;
@@ -926,6 +927,161 @@ const selectPriorityContinuousData = (samples: PrioritySegmentSample[]): Priorit
   };
 };
 
+interface OnTheFlyPredictionModel {
+  sourceSensor: string;
+  roughZ0: number;
+  predSlope: number;
+  predStartH: number;
+  predEndH: number;
+  predMidH: number;
+  baseTimeRef: number;
+  didPrioritize: boolean;
+  roughFreqs: number[];
+  roughAmpsA: number[];
+  roughAmpsB: number[];
+  hasRoughHarm: boolean;
+}
+
+const fitOnTheFlyPredictionModel = (
+  records: TideRecord[],
+  validCache: Record<string, TideRecord[]>,
+  sourceSensor: string,
+  selectedSensor: string
+): OnTheFlyPredictionModel | null => {
+  if (!records.length || !sourceSensor) return null;
+
+  const samples: PrioritySegmentSample[] = [];
+  const cachedArr = validCache?.[sourceSensor];
+  const useCachedArr = Boolean(cachedArr && cachedArr.length === records.length);
+
+  for (let i = 0; i < records.length; i++) {
+    const r = records[i];
+    let v: number | undefined;
+    if (useCachedArr) {
+      v = cachedArr[i]?.filtered;
+    } else if (sourceSensor === selectedSensor && !r.isOutlier && typeof r.filtered === 'number' && Number.isFinite(r.filtered)) {
+      v = r.filtered;
+    } else {
+      v = r.allSamples?.[sourceSensor];
+    }
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      samples.push({
+        index: i,
+        timeMs: r.timestamp.getTime(),
+        value: v
+      });
+    }
+  }
+
+  if (!samples.length) return null;
+
+  const yearRef = records[0]?.timestamp?.getUTCFullYear() || new Date().getUTCFullYear();
+  const baseTimeRef = Date.UTC(yearRef, 0, 1, 0, 0, 0);
+  const priority = selectPriorityContinuousData(samples);
+  const activeSamples = priority.didPrioritize ? priority.samples : samples;
+  const totalSpanHours = (samples[samples.length - 1].timeMs - samples[0].timeMs) / 3600000;
+  const predDurationHours = priority.didPrioritize && priority.durationHours > 0 ? priority.durationHours : totalSpanHours;
+  const predIsInsufficient = predDurationHours < 14 * 24;
+  const predBaseMean = priority.mean;
+  const predStartH = (priority.startMs - baseTimeRef) / 3600000;
+  const predEndH = (priority.endMs - baseTimeRef) / 3600000;
+  const predMidH = (predStartH + predEndH) / 2;
+
+  let predSlope = 0;
+  if (!predIsInsufficient && activeSamples.length > 1) {
+    let sX = 0, sY = 0, sXY = 0, sX2 = 0;
+    const pLen = activeSamples.length;
+    for (let i = 0; i < pLen; i++) {
+      const s = activeSamples[i];
+      const tH = (s.timeMs - baseTimeRef) / 3600000;
+      const dH = priority.didPrioritize ? (tH - predMidH) : tH;
+      sX += dH;
+      sY += s.value;
+      sXY += dH * s.value;
+      sX2 += dH * dH;
+    }
+    const pDenom = pLen * sX2 - sX * sX;
+    predSlope = pDenom !== 0 ? (pLen * sXY - sX * sY) / pDenom : 0;
+  }
+
+  let roughZ0 = predBaseMean;
+  let roughCompsToFit: string[] = [];
+  let roughSolution: number[] = [];
+
+  if (!predIsInsufficient && activeSamples.length >= 12) {
+    const rayleighCriterionFreqRough = 1.0 / Math.max(1, predDurationHours);
+    const priorityListRough = ['M2', 'S2', 'K1', 'O1', 'N2', 'K2', 'P1', 'M4', 'MS4', 'Q1', 'J1', '2N2', 'MU2', 'NU2', 'L2', 'T2', 'S4', 'M6', 'S6', 'MN4', 'MSf', 'Mf', 'Mm', 'Ssa', 'Sa', 'E2', 'La2', 'M3', 'M8', 'MKS2', 'MSqm', 'Mtm', 'N4', 'R2', 'S1'];
+    const allHarms = Object.keys(HARMONIC_FREQS);
+    for (let i = 0; i < allHarms.length; i++) {
+      if (!priorityListRough.includes(allHarms[i])) priorityListRough.push(allHarms[i]);
+    }
+
+    const autoComps: string[] = [];
+    for (let cIdx = 0; cIdx < priorityListRough.length; cIdx++) {
+      const c = priorityListRough[cIdx];
+      if (!HARMONIC_FREQS[c]) continue;
+      let canAdd = true;
+      for (let i = 0; i < autoComps.length; i++) {
+        if (Math.abs(HARMONIC_FREQS[c].f - HARMONIC_FREQS[autoComps[i]].f) < rayleighCriterionFreqRough) {
+          canAdd = false;
+          break;
+        }
+      }
+      if (canAdd) autoComps.push(c);
+    }
+
+    const maxRoughComps = Math.max(1, Math.floor((activeSamples.length - 3) / 4));
+    roughCompsToFit = autoComps.filter(c => HARMONIC_FREQS[c] !== undefined).slice(0, maxRoughComps);
+
+    const roughStep = activeSamples.length > 12000 ? Math.ceil(activeSamples.length / 12000) : 1;
+    const t_hours_rough: number[] = [];
+    const y_raw_detrended: number[] = [];
+    for (let i = 0; i < activeSamples.length; i += roughStep) {
+      const s = activeSamples[i];
+      const tH = (s.timeMs - baseTimeRef) / 3600000;
+      t_hours_rough.push(tH);
+      const dH = priority.didPrioritize ? (tH - predMidH) : tH;
+      y_raw_detrended.push(s.value - predSlope * dH);
+    }
+
+    roughSolution = solveLeastSquares(t_hours_rough, y_raw_detrended, roughCompsToFit);
+    if (Number.isFinite(roughSolution[0])) {
+      roughZ0 = roughSolution[0];
+    }
+  }
+
+  const hasRoughHarm = !predIsInsufficient && roughSolution.length > 0 && roughCompsToFit.length > 0;
+  return {
+    sourceSensor,
+    roughZ0,
+    predSlope,
+    predStartH,
+    predEndH,
+    predMidH,
+    baseTimeRef,
+    didPrioritize: priority.didPrioritize,
+    roughFreqs: roughCompsToFit.map(comp => 2 * Math.PI * (HARMONIC_FREQS[comp]?.f || 0)),
+    roughAmpsA: roughCompsToFit.map((_, i) => roughSolution[1 + 2 * i] || 0),
+    roughAmpsB: roughCompsToFit.map((_, i) => roughSolution[1 + 2 * i + 1] || 0),
+    hasRoughHarm
+  };
+};
+
+const evaluatePredictionAt = (model: OnTheFlyPredictionModel, timeMs: number): number => {
+  const tHour = (timeMs - model.baseTimeRef) / 3600000;
+  const slopeDeltaH = model.didPrioritize
+    ? (Math.max(model.predStartH, Math.min(model.predEndH, tHour)) - model.predMidH)
+    : tHour;
+  let val = model.roughZ0 + model.predSlope * slopeDeltaH;
+  if (model.hasRoughHarm) {
+    for (let i = 0; i < model.roughFreqs.length; i++) {
+      const arg = model.roughFreqs[i] * tHour;
+      val += model.roughAmpsA[i] * Math.cos(arg) + model.roughAmpsB[i] * Math.sin(arg);
+    }
+  }
+  return val;
+};
+
 interface PartialModifier {
   startMs: number;
   endMs: number;
@@ -979,6 +1135,7 @@ export default function App() {
   // Configuration State
   const [availableSensors, setAvailableSensors] = useState<string[]>([]);
   const [selectedSensor, setSelectedSensor] = useState('');
+  const [predictionSourceSensor, setPredictionSourceSensor] = useState('');
   const [visibleSensors, setVisibleSensors] = useState<string[]>([]);
   const [constituentSet, setConstituentSet] = useState<string>('9');
   const [harmonicMethod, setHarmonicMethod] = useState<'ols' | 'fft'>('ols');
@@ -987,6 +1144,14 @@ export default function App() {
   const [loadingMessage, setLoadingMessage] = useState('MEMPROSES DATA...');
   const [verticalOffset, setVerticalOffset] = useState<number>(0);
   const [timeOffset, setTimeOffset] = useState<number>(0);
+  const [sensorVerticalOffsets, setSensorVerticalOffsets] = useState<Record<string, number>>({});
+  const [sensorTimeOffsets, setSensorTimeOffsets] = useState<Record<string, number>>({});
+
+  useEffect(() => {
+    if (availableSensors.length > 0 && (!predictionSourceSensor || !availableSensors.includes(predictionSourceSensor))) {
+      setPredictionSourceSensor(selectedSensor && availableSensors.includes(selectedSensor) ? selectedSensor : availableSensors[0]);
+    }
+  }, [availableSensors, predictionSourceSensor, selectedSensor]);
 
   useEffect(() => {
     if (!isLoading) {
@@ -1107,6 +1272,7 @@ export default function App() {
   const [fetchedSqlQuery, setFetchedSqlQuery] = useState<string | null>(null);
   const [dashboardViewState, setDashboardViewState] = useState<DashboardViewState>(createDefaultDashboardViewState);
   const [predictionViewState, setPredictionViewState] = useState<PredictionViewState>(createDefaultPredictionViewState);
+  const [dashboardWarning, setDashboardWarning] = useState<string | null>(null);
 
   const handleSelectStation = (station: { id: string; StationID?: string; name: string; lat: number | string; lon: number | string }) => {
     const resolvedId = String(station.StationID || station.id || "").trim();
@@ -1272,18 +1438,24 @@ export default function App() {
       return updated;
   };
 
-  const runAnalysis = (rawRows: any[], sensorToUse?: string, vOffset: number = verticalOffset, tOffset: number = timeOffset, activeMods: PartialModifier[] = modifiers, useDeTiding: boolean = isDeTiding, combSettings: any = combinationSettings, interpSettings: any = interpolationSettings, forceFullAnalysis: boolean = isFullAnalysisRun, overrideFilterWindow?: number, method: 'ols' | 'fft' = harmonicMethod, usePembersihan: boolean = isPembersihanActive, useFilter: boolean = isFilterActive, hDataSelection: string = harmonicDataSelection, overrideSensors?: string[], useGeneralOutlierFilter: boolean = excludeGeneralOutlier, overridePredictedLevels?: (number | undefined)[]) => {
+  const runAnalysis = (rawRows: any[], sensorToUse?: string, vOffset?: number, tOffset?: number, activeMods: PartialModifier[] = modifiers, useDeTiding: boolean = isDeTiding, combSettings: any = combinationSettings, interpSettings: any = interpolationSettings, forceFullAnalysis: boolean = isFullAnalysisRun, overrideFilterWindow?: number, method: 'ols' | 'fft' = harmonicMethod, usePembersihan?: boolean, useFilter?: boolean, hDataSelection: string = harmonicDataSelection, overrideSensors?: string[], useGeneralOutlierFilter: boolean = excludeGeneralOutlier, overridePredictedLevels?: (number | undefined)[], overrideSensorVOffsets?: Record<string, number>, overrideSensorTOffsets?: Record<string, number>) => {
     if (!rawRows.length) return;
     if (isProcessing.current) return;
     const currentSensor = sensorToUse || selectedSensor;
     if (!currentSensor) return;
     const useFilterWindow = overrideFilterWindow ?? filterWindow;
     const sensorsList = overrideSensors ?? availableSensors;
+    const vOffsetsMap = overrideSensorVOffsets ?? sensorVerticalOffsets;
+    const tOffsetsMap = overrideSensorTOffsets ?? sensorTimeOffsets;
+    const effectiveVOffset = vOffset ?? (vOffsetsMap[currentSensor] ?? verticalOffset);
+    const effectiveTOffset = tOffset ?? (tOffsetsMap[currentSensor] ?? timeOffset);
+    const effectiveUsePembersihan = usePembersihan ?? (sensorPembersihanActive[currentSensor] || false);
+    const effectiveUseFilter = useFilter ?? (sensorFilterActive[currentSensor] || false);
 
     isProcessing.current = true;
     setIsLoading(true);
     setLoadingProgress(prev => Math.max(prev, 15));
-    setLoadingMessage(forceFullAnalysis ? 'MENYIAPKAN ANALISIS HARMONIK...' : (usePembersihan ? 'MENYIAPKAN PEMBERSIHAN DATA...' : 'MEMPROSES DATA...'));
+    setLoadingMessage(forceFullAnalysis ? 'MENYIAPKAN ANALISIS HARMONIK...' : (effectiveUsePembersihan ? 'MENYIAPKAN PEMBERSIHAN DATA...' : 'MEMPROSES DATA...'));
 
     const yieldTick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
@@ -1345,7 +1517,7 @@ export default function App() {
           }
 
           const unmodifiedDateMs = dateObj.getTime();
-          let localTOffset = tOffset;
+          let localTOffset = effectiveTOffset;
           if (hasActiveMods) {
               for (let mIdx = 0; mIdx < activeMods.length; mIdx++) {
                   const mod = activeMods[mIdx];
@@ -1380,7 +1552,9 @@ export default function App() {
               if (useGeneralOutlierFilter && (sValRaw === 999 || sValRaw === -999 || sValRaw === 9999 || sValRaw === -9999 || sValRaw < -200 || sValRaw > 900)) sValRaw = NaN;
               if (sensorIsCm[sIdx] && !isNaN(sValRaw)) sValRaw = sValRaw / 100;
 
+              const sVOffset = s === currentSensor ? effectiveVOffset : (vOffsetsMap[s] ?? 0);
               if (!isNaN(sValRaw)) {
+                  sValRaw += sVOffset;
                   if (hasActiveMods) {
                       for (let mIdx = 0; mIdx < activeMods.length; mIdx++) {
                           const mod = activeMods[mIdx];
@@ -1393,7 +1567,7 @@ export default function App() {
                           }
                       }
                   }
-                  allSamples[s] = Math.round(sValRaw * 1000) / 1000;
+                  allSamples[s] = isNaN(sValRaw) ? NaN : Math.round(sValRaw * 1000) / 1000;
               }
           }
 
@@ -1409,7 +1583,7 @@ export default function App() {
 
           if (useGeneralOutlierFilter && (valRaw === 999 || valRaw === -999 || valRaw === 9999 || valRaw === -9999 || valRaw < -200 || valRaw > 900)) valRaw = NaN;
           if (isCurrentCm && !isNaN(valRaw)) valRaw = valRaw / 100;
-          valRaw += vOffset;
+          valRaw += effectiveVOffset;
 
           if (!isNaN(valRaw) && hasActiveMods) {
               for (let mIdx = 0; mIdx < activeMods.length; mIdx++) {
@@ -1616,7 +1790,7 @@ export default function App() {
         let roughLAT = 0;
         let roughSolution: number[] = [];
 
-        if (usePembersihan || forceFullAnalysis || useFilter) {
+        if (effectiveUsePembersihan || forceFullAnalysis || effectiveUseFilter) {
             let sumRaw = 0;
             let nRaw = 0;
             for (let i = 0; i < processed.length; i++) {
@@ -1658,7 +1832,7 @@ export default function App() {
             }
 
             // Full rough harmonic fit is ONLY needed when outlier cleaning or full harmonic analysis is requested
-            if (usePembersihan || forceFullAnalysis) {
+            if (effectiveUsePembersihan || forceFullAnalysis) {
                 if (shouldYield) {
                     setLoadingProgress(prev => Math.max(prev, 32));
                     setLoadingMessage('MENDETEKSI OUTLIER HARMONIK...');
@@ -1790,7 +1964,7 @@ export default function App() {
                         r.isOutlier = true;
                         continue;
                     }
-                    if (!usePembersihan) {
+                    if (!effectiveUsePembersihan) {
                         r.isOutlier = false;
                         continue;
                     }
@@ -1834,7 +2008,7 @@ export default function App() {
             }
         }
 
-        if (!(usePembersihan || forceFullAnalysis) && overridePredictedLevels && overridePredictedLevels.length === processed.length) {
+        if (!(effectiveUsePembersihan || forceFullAnalysis) && overridePredictedLevels && overridePredictedLevels.length === processed.length) {
             for (let idx = 0; idx < processed.length; idx++) {
                 const pv = overridePredictedLevels[idx];
                 if (typeof pv === 'number' && Number.isFinite(pv)) {
@@ -1850,7 +2024,7 @@ export default function App() {
         }
 
         // 3. Low-Pass Filter Logic
-        if (!useFilter) {
+        if (!effectiveUseFilter) {
             for (let i = 0; i < processed.length; i++) {
                 const r = processed[i];
                 r.filtered = r.isOutlier ? NaN : r.raw;
@@ -1952,6 +2126,34 @@ export default function App() {
                         output[i] = b0 * cleanedInput[i] + b1 * cleanedInput[i-1] + b2 * cleanedInput[i-2] - a1 * output[i-1] - a2 * output[i-2];
                     }
                     processed[i].filtered = isNaN(validUnfiltered[i]) ? NaN : Math.round(output[i] * 1000) / 1000;
+                }
+            }
+        }
+
+        // Sync validated/filtered results & outlier flags directly onto each sensor's plotted line (allSamples)
+        for (let i = 0; i < processed.length; i++) {
+            const r = processed[i];
+            if (!r.allSamples) r.allSamples = {};
+            r.allSamples[currentSensor] = r.filtered;
+
+            if (effectiveUsePembersihan && r.isOutlier && typeof r.raw === 'number' && !isNaN(r.raw)) {
+                if (!r.outlierSamples) r.outlierSamples = {};
+                r.outlierSamples[currentSensor] = r.raw;
+            }
+
+            for (let sIdx = 0; sIdx < sensorsCount; sIdx++) {
+                const s = sensorsList[sIdx];
+                if (s === currentSensor) continue;
+                const cachedArr = validCache[s];
+                if (cachedArr && cachedArr.length === processed.length) {
+                    const cachedRec = cachedArr[i];
+                    if (cachedRec) {
+                        r.allSamples[s] = cachedRec.filtered;
+                        if (sensorPembersihanActive[s] && cachedRec.isOutlier && typeof cachedRec.raw === 'number' && !isNaN(cachedRec.raw)) {
+                            if (!r.outlierSamples) r.outlierSamples = {};
+                            r.outlierSamples[s] = cachedRec.raw;
+                        }
+                    }
                 }
             }
         }
@@ -2727,7 +2929,7 @@ export default function App() {
       }
     };
 
-    if (forceFullAnalysis || usePembersihan) {
+    if (forceFullAnalysis || effectiveUsePembersihan) {
       setTimeout(() => { void executeAnalysis(true); }, 16);
     } else {
       void executeAnalysis(false);
@@ -2933,10 +3135,16 @@ export default function App() {
         setVisibleSensors(detectedSensors);
         const initialSensor = detectedSensors.length > 0 ? detectedSensors[0] : '';
         setSelectedSensor(initialSensor);
+        setPredictionSourceSensor(initialSensor);
         setFetchedSqlQuery(null);
         setRawData(mergedData);
         setModifiers([]); // Reset modifiers on new file load
+        setVerticalOffset(0);
+        setTimeOffset(0);
+        setSensorVerticalOffsets({});
+        setSensorTimeOffsets({});
         setIsFullAnalysisRun(false);
+        setValidCache({});
         let initialFilterWindow = 15;
         if (mergedData.length > 1) {
             const ts1 = new Date(mergedData[0]['Timestamp'] || mergedData[0][0]).getTime();
@@ -2954,7 +3162,7 @@ export default function App() {
         setPredictionViewState(createDefaultPredictionViewState());
         setExcludeGeneralOutlier(true);
 
-        runAnalysis(mergedData, initialSensor, verticalOffset, timeOffset, [], isDeTiding, combinationSettings, interpolationSettings, false, initialFilterWindow, harmonicMethod, false, false, harmonicDataSelection, detectedSensors, true);
+        runAnalysis(mergedData, initialSensor, 0, 0, [], isDeTiding, combinationSettings, interpolationSettings, false, initialFilterWindow, harmonicMethod, false, false, harmonicDataSelection, detectedSensors, true, undefined, {}, {});
         setActiveTab('dashboard');
         setShowMetadataModal(true);
       } catch (err) {
@@ -3604,7 +3812,33 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
           {['dashboard', 'connect', 'validate', 'harmonic', 'predictions', 'tsunami', 'summarize', 'utilities', 'about'].map((tab) => (
             <button
               key={tab}
-              onClick={() => setActiveTab(tab)}
+              onClick={() => {
+                if (tab === 'validate' && records.length > 0 && availableSensors.length > 0) {
+                  const activePlot = availableSensors.filter(s => visibleSensors.includes(s) && !dashboardViewState.hiddenLines[s]);
+                  if (activePlot.length === 1) {
+                    const target = activePlot[0];
+                    if (target !== selectedSensor) {
+                      const nextV = sensorVerticalOffsets[target] ?? 0;
+                      const nextT = sensorTimeOffsets[target] ?? 0;
+                      setSelectedSensor(target);
+                      setVerticalOffset(nextV);
+                      setTimeOffset(nextT);
+                      setIsFullAnalysisRun(false);
+                      runAnalysis(rawData, target, nextV, nextT, modifiers, isDeTiding, combinationSettings, interpolationSettings, false, undefined, harmonicMethod, sensorPembersihanActive[target] || false, sensorFilterActive[target] || false);
+                    }
+                    setDashboardWarning(null);
+                    setActiveTab('validate');
+                  } else if (activePlot.length > 1) {
+                    setDashboardWarning("Proses validasi/modifikasi hanya dapat dilakukan untuk satu  sensor dalam satu waktu");
+                    setActiveTab('dashboard');
+                  } else {
+                    setDashboardWarning("Tidak ada garis sensor yang aktif. Silakan aktifkan (ON) satu garis sensor pada grafik terlebih dahulu.");
+                    setActiveTab('dashboard');
+                  }
+                  return;
+                }
+                setActiveTab(tab);
+              }}
               title={!isSidebarOpen ? tab : ''}
               className={cn(
                 "w-full flex items-center rounded-lg text-sm font-medium transition-colors cursor-pointer",
@@ -3958,9 +4192,14 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                       setAvailableSensors(columns);
                       if (initialSensor) {
                           setSelectedSensor(initialSensor);
+                          setPredictionSourceSensor(initialSensor);
                       }
                       setVisibleSensors(columns);
                       setModifiers([]);
+                      setVerticalOffset(0);
+                      setTimeOffset(0);
+                      setSensorVerticalOffsets({});
+                      setSensorTimeOffsets({});
                       setSensorPembersihanActive({});
                       setSensorFilterActive({});
                       setIsFullAnalysisRun(false);
@@ -3980,7 +4219,7 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                       setDashboardViewState(createDefaultDashboardViewState());
                       setPredictionViewState(createDefaultPredictionViewState());
 
-                      runAnalysis(data, initialSensor, verticalOffset, timeOffset, [], isDeTiding, combinationSettings, interpolationSettings, false, initialFilterWindow, harmonicMethod, false, false, harmonicDataSelection, columns, shouldExcludeGeneralOutliers);
+                      runAnalysis(data, initialSensor, 0, 0, [], isDeTiding, combinationSettings, interpolationSettings, false, initialFilterWindow, harmonicMethod, false, false, harmonicDataSelection, columns, shouldExcludeGeneralOutliers, undefined, {}, {});
                       setActiveTab('dashboard');
                   }} 
                   onStationMetaLoaded={(name, lat, lon, stId) => {
@@ -4021,14 +4260,30 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                     selectedSensor={selectedSensor}
                     onNavigateToConnect={() => setActiveTab('connect')}
                     onSelectSensor={(newSensor: string) => {
-                        if (!newSensor) return;
+                        if (!newSensor || newSensor === selectedSensor) return;
+                        const nextV = sensorVerticalOffsets[newSensor] ?? 0;
+                        const nextT = sensorTimeOffsets[newSensor] ?? 0;
                         setSelectedSensor(newSensor);
+                        setVerticalOffset(nextV);
+                        setTimeOffset(nextT);
                         setIsFullAnalysisRun(false);
                         const newIsPem = sensorPembersihanActive[newSensor] || false;
                         const newIsFil = sensorFilterActive[newSensor] || false;
-                        runAnalysis(rawData, newSensor, verticalOffset, timeOffset, modifiers, isDeTiding, combinationSettings, interpolationSettings, false, undefined, harmonicMethod, newIsPem, newIsFil);
+                        runAnalysis(rawData, newSensor, nextV, nextT, modifiers, isDeTiding, combinationSettings, interpolationSettings, false, undefined, harmonicMethod, newIsPem, newIsFil);
                     }}
-                    onNavigateToValidate={() => setActiveTab('validate')}
+                    onNavigateToValidate={(targetSensor?: string) => {
+                        const s = targetSensor || selectedSensor;
+                        if (s && s !== selectedSensor) {
+                          const nextV = sensorVerticalOffsets[s] ?? 0;
+                          const nextT = sensorTimeOffsets[s] ?? 0;
+                          setSelectedSensor(s);
+                          setVerticalOffset(nextV);
+                          setTimeOffset(nextT);
+                          setIsFullAnalysisRun(false);
+                          runAnalysis(rawData, s, nextV, nextT, modifiers, isDeTiding, combinationSettings, interpolationSettings, false, undefined, harmonicMethod, sensorPembersihanActive[s] || false, sensorFilterActive[s] || false);
+                        }
+                        setActiveTab('validate');
+                    }}
                     rawData={rawData}
                     validCache={validCache}
                     runAnalysis={runAnalysis}
@@ -4041,6 +4296,16 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                     setVerticalOffset={setVerticalOffset}
                     timeOffset={timeOffset}
                     setTimeOffset={setTimeOffset}
+                    sensorVerticalOffsets={sensorVerticalOffsets}
+                    setSensorVerticalOffsets={setSensorVerticalOffsets}
+                    sensorTimeOffsets={sensorTimeOffsets}
+                    setSensorTimeOffsets={setSensorTimeOffsets}
+                    setSelectedSensor={setSelectedSensor}
+                    sensorPembersihanActive={sensorPembersihanActive}
+                    sensorFilterActive={sensorFilterActive}
+                    predictionSourceSensor={predictionSourceSensor}
+                    setPredictionSourceSensor={setPredictionSourceSensor}
+                    harmonicMethod={harmonicMethod}
                     isDeTiding={isDeTiding}
                     setIsDeTiding={setIsDeTiding}
                     combinationSettings={combinationSettings}
@@ -4051,9 +4316,13 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                     runInterpolation={runInterpolation}
                     viewState={dashboardViewState}
                     setViewState={setDashboardViewState}
+                    externalWarning={dashboardWarning}
+                    clearExternalWarning={() => setDashboardWarning(null)}
                     onReset={() => {
                         setVerticalOffset(0);
                         setTimeOffset(0);
+                        setSensorVerticalOffsets({});
+                        setSensorTimeOffsets({});
                         setModifiers([]);
                         setCombinationSettings({ enabled: false, referenceSensor: '', sourceSensors: [] });
                         setInterpolationSettings({ enabled: false, maxGapMinutes: 360 });
@@ -4061,9 +4330,10 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                         setIsFullAnalysisRun(false);
                         setSensorPembersihanActive({});
                         setSensorFilterActive({});
+                        setPredictionSourceSensor(selectedSensor || availableSensors[0] || '');
                         
                         // Still run raw analysis without any offsets to recompute raw
-                        runAnalysis(rawData, selectedSensor, 0, 0, [], isDeTiding, { enabled: false, referenceSensor: '', sourceSensors: [] }, { enabled: false, maxGapMinutes: 360 }, false, undefined, harmonicMethod, false, false);
+                        runAnalysis(rawData, selectedSensor, 0, 0, [], isDeTiding, { enabled: false, referenceSensor: '', sourceSensors: [] }, { enabled: false, maxGapMinutes: 360 }, false, undefined, harmonicMethod, false, false, harmonicDataSelection, undefined, excludeGeneralOutlier, undefined, {}, {});
                     }}
                 />
             )}
@@ -4652,7 +4922,7 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
 
 // --- SUB-VIEWS ---
 
-function DashboardView({ records, z0, trend, datums, harmonicResults, predictions, useTrendInPrediction, title, stationId, sessionDbCreds, fetchedSqlQuery, availableSensors, selectedSensor, onSelectSensor, onNavigateToValidate, onNavigateToConnect, rawData, validCache, runAnalysis, setRecords, visibleSensors, setVisibleSensors, modifiers, setModifiers, verticalOffset, setVerticalOffset, timeOffset, setTimeOffset, onReset, isDeTiding, setIsDeTiding, combinationSettings, setCombinationSettings, setShowCombinationModal, interpolationSettings, setInterpolationSettings, runInterpolation, viewState, setViewState }: any) {
+function DashboardView({ records, z0, trend, datums, harmonicResults, predictions, useTrendInPrediction, title, stationId, sessionDbCreds, fetchedSqlQuery, availableSensors, selectedSensor, setSelectedSensor, onSelectSensor, onNavigateToValidate, onNavigateToConnect, rawData, validCache, runAnalysis, setRecords, visibleSensors, setVisibleSensors, modifiers, setModifiers, verticalOffset, setVerticalOffset, timeOffset, setTimeOffset, sensorVerticalOffsets, setSensorVerticalOffsets, sensorTimeOffsets, setSensorTimeOffsets, sensorPembersihanActive, sensorFilterActive, predictionSourceSensor, setPredictionSourceSensor, harmonicMethod, onReset, isDeTiding, setIsDeTiding, combinationSettings, setCombinationSettings, setShowCombinationModal, interpolationSettings, setInterpolationSettings, runInterpolation, viewState, setViewState, externalWarning, clearExternalWarning }: any) {
   const {
     isControlsOpen,
     hiddenLines,
@@ -4718,11 +4988,125 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
   const setDbExportStart = setField('dbExportStart');
   const setDbExportEnd = setField('dbExportEnd');
 
+  const SINGLE_SENSOR_WARNING = "Proses validasi/modifikasi hanya dapat dilakukan untuk satu  sensor dalam satu waktu";
+  const [modificationWarning, setModificationWarning] = useState<string | null>(null);
+  useEffect(() => {
+    if (externalWarning) {
+      setModificationWarning(externalWarning);
+      clearExternalWarning?.();
+    }
+  }, [externalWarning]);
+  const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [copiedDbQuery, setCopiedDbQuery] = useState(false);
   const chartRef = useRef<HTMLDivElement>(null);
   const [contextMenu, setContextMenu] = useState<{ x: number, y: number } | null>(null);
   const chartScrollRef = useRef<HTMLDivElement>(null);
+
+  const activePlotSensors = useMemo(() => {
+    return (availableSensors as string[]).filter((s: string) => visibleSensors.includes(s) && !hiddenLines[s]);
+  }, [availableSensors, visibleSensors, hiddenLines]);
+
+  const activeEditSensor = activePlotSensors.length === 1 ? activePlotSensors[0] : null;
+  const activeVOffsetVal = activeEditSensor ? (sensorVerticalOffsets?.[activeEditSensor] ?? 0) : verticalOffset;
+  const activeTOffsetVal = activeEditSensor ? (sensorTimeOffsets?.[activeEditSensor] ?? 0) : timeOffset;
+
+  const [vOffsetDraft, setVOffsetDraft] = useState<string>(activeVOffsetVal === 0 ? '' : String(activeVOffsetVal));
+  const [tOffsetDraft, setTOffsetDraft] = useState<string>(activeTOffsetVal === 0 ? '' : String(activeTOffsetVal));
+
+  useEffect(() => {
+    setVOffsetDraft(activeVOffsetVal === 0 ? '' : String(activeVOffsetVal));
+  }, [activeVOffsetVal, activeEditSensor, selectedSensor]);
+
+  useEffect(() => {
+    setTOffsetDraft(activeTOffsetVal === 0 ? '' : String(activeTOffsetVal));
+  }, [activeTOffsetVal, activeEditSensor, selectedSensor]);
+
+  useEffect(() => {
+    if (activePlotSensors.length === 1) {
+      setModificationWarning(null);
+      if (activePlotSensors[0] !== selectedSensor && onSelectSensor) {
+        onSelectSensor(activePlotSensors[0]);
+      }
+    } else if (dragAction === 'delete') {
+      setDragAction('zoom');
+    }
+  }, [activePlotSensors, selectedSensor]);
+
+  const showFeedback = (msg: string) => {
+    setActionFeedback(msg);
+    setTimeout(() => {
+      setActionFeedback(prev => prev === msg ? null : prev);
+    }, 3500);
+  };
+
+  const getSingleTargetSensorOrWarn = (): string | null => {
+    if (activePlotSensors.length === 1) {
+      return activePlotSensors[0];
+    }
+    if (activePlotSensors.length > 1) {
+      setModificationWarning(SINGLE_SENSOR_WARNING);
+      return null;
+    }
+    setModificationWarning("Tidak ada garis sensor yang aktif. Silakan aktifkan (ON) satu garis sensor pada grafik terlebih dahulu.");
+    return null;
+  };
+
+  const toggleSensorLine = (s: string) => {
+    if (!visibleSensors.includes(s)) {
+      setVisibleSensors((prev: string[]) => [...prev, s]);
+      setHiddenLines(prev => ({ ...prev, [s]: false }));
+    } else {
+      setHiddenLines(prev => ({ ...prev, [s]: !prev[s] }));
+    }
+  };
+
+  const applyModificationWithSensor = (
+    targetSensor: string,
+    nextMods: any[],
+    opts?: {
+      vOffset?: number;
+      tOffset?: number;
+      vOffsetsMap?: Record<string, number>;
+      tOffsetsMap?: Record<string, number>;
+      overridePredictedLevels?: (number | undefined)[];
+    }
+  ) => {
+    const nextVMap = opts?.vOffsetsMap ?? sensorVerticalOffsets ?? {};
+    const nextTMap = opts?.tOffsetsMap ?? sensorTimeOffsets ?? {};
+    const effV = opts?.vOffset ?? nextVMap[targetSensor] ?? 0;
+    const effT = opts?.tOffset ?? nextTMap[targetSensor] ?? 0;
+    const effPem = sensorPembersihanActive?.[targetSensor] || false;
+    const effFil = sensorFilterActive?.[targetSensor] || false;
+
+    if (targetSensor !== selectedSensor && setSelectedSensor) {
+      setSelectedSensor(targetSensor);
+    }
+    setVerticalOffset(effV);
+    setTimeOffset(effT);
+
+    runAnalysis(
+      rawData,
+      targetSensor,
+      effV,
+      effT,
+      nextMods,
+      isDeTiding,
+      combinationSettings,
+      interpolationSettings,
+      false,
+      undefined,
+      harmonicMethod,
+      effPem,
+      effFil,
+      undefined,
+      undefined,
+      undefined,
+      opts?.overridePredictedLevels,
+      nextVMap,
+      nextTMap
+    );
+  };
 
   const brushData = useMemo(() => {
     if (!records.length) return [];
@@ -4785,7 +5169,42 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     message?: string;
   } | null>(null);
 
+  const predRefSensorName = (predictionSourceSensor && availableSensors.includes(predictionSourceSensor))
+    ? predictionSourceSensor
+    : (selectedSensor || availableSensors[0] || '');
+
+  const onTheFlyPredModel = useMemo(() => {
+    return fitOnTheFlyPredictionModel(records, validCache, predRefSensorName, selectedSensor);
+  }, [records, validCache, predRefSensorName, selectedSensor]);
+
+  const { outlierIndicesBySensor, outlierRecordIndices } = useMemo(() => {
+    const bySensor: Record<string, number[]> = {};
+    const recIdxs: number[] = [];
+    for (let i = 0; i < records.length; i++) {
+      const os = records[i]?.outlierSamples;
+      if (!os) continue;
+      let addedRec = false;
+      const keys = Object.keys(os);
+      for (let k = 0; k < keys.length; k++) {
+        const s = keys[k];
+        const v = os[s];
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          if (!bySensor[s]) bySensor[s] = [];
+          bySensor[s].push(i);
+          if (!addedRec) {
+            recIdxs.push(i);
+            addedRec = true;
+          }
+        }
+      }
+    }
+    return { outlierIndicesBySensor: bySensor, outlierRecordIndices: recIdxs };
+  }, [records]);
+
   const handleCalculateMSL = () => {
+    const targetSensor = getSingleTargetSensorOrWarn();
+    if (!targetSensor) return;
+
     let sum = 0;
     let count = 0;
     let predSum = 0;
@@ -4796,13 +5215,14 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         if (zoomDomain) {
             if (timeMs < zoomDomain.start || timeMs > zoomDomain.end) return;
         }
-        const v = validCache?.[selectedSensor]?.[i]?.filtered;
+        const v = validCache?.[targetSensor]?.[i]?.filtered ?? (targetSensor === selectedSensor ? r.filtered : undefined) ?? r.allSamples?.[targetSensor];
         if (typeof v === 'number' && !isNaN(v)) {
             sum += v;
             count++;
         }
-        if (typeof r.predictedLevel === 'number' && !isNaN(r.predictedLevel)) {
-            predSum += r.predictedLevel;
+        const pVal = onTheFlyPredModel ? evaluatePredictionAt(onTheFlyPredModel, timeMs) : r.predictedLevel;
+        if (typeof pVal === 'number' && !isNaN(pVal)) {
+            predSum += pVal;
             predCount++;
         }
     });
@@ -4810,14 +5230,16 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     if (count > 0) {
         const msl = sum / count;
         const predMsl = predCount > 0 ? predSum / predCount : null;
-        setMslResult(`Muka Laut Rerata (Area Tampil): ${msl.toFixed(4)} m${predMsl !== null ? ` | Rough Pred: ${predMsl.toFixed(4)} m` : ''}`);
+        setMslResult(`Muka Laut Rerata (${targetSensor}): ${msl.toFixed(4)} m${predMsl !== null ? ` | Rough Pred (${predRefSensorName}): ${predMsl.toFixed(4)} m` : ''}`);
     } else {
         setMslResult("Tidak ada data valid yang dapat dihitung di area ini.");
     }
   };
 
   const handleFitToPrediction = () => {
-    if (!records.length || !selectedSensor) return;
+    if (!records.length) return;
+    const targetSensor = getSingleTargetSensorOrWarn();
+    if (!targetSensor) return;
 
     const isZoomed = Boolean(zoomDomain);
     const rangeStartMs = zoomDomain ? zoomDomain.start : records[0].timestamp.getTime();
@@ -4830,7 +5252,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
       const r = records[i];
       const timeMs = r.timestamp.getTime();
       if (timeMs < rangeStartMs || timeMs > rangeEndMs) continue;
-      const v = validCache?.[selectedSensor]?.[i]?.filtered ?? r.filtered;
+      const v = validCache?.[targetSensor]?.[i]?.filtered ?? (targetSensor === selectedSensor ? r.filtered : undefined) ?? r.allSamples?.[targetSensor];
       if (typeof v === 'number' && Number.isFinite(v)) {
         obsSum += v;
         obsCount++;
@@ -4841,7 +5263,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
       setFitResult({
         success: false,
         scopeLabel,
-        sensor: selectedSensor,
+        sensor: targetSensor,
         message: 'Tidak ada data pengamatan valid pada rentang grafik yang dipilih.'
       });
       return;
@@ -4851,18 +5273,32 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     const predSeries: (number | undefined)[] = new Array(records.length).fill(undefined);
     let sourceLabel = '';
 
-    // Tier 1: Existing predictedLevel on chart records
+    // Tier 1: On-the-fly Predicted curve from chosen reference sensor (or stored predictedLevel)
     let tier1Count = 0;
-    for (let i = 0; i < records.length; i++) {
-      const pVal = records[i].predictedLevel;
-      if (typeof pVal === 'number' && Number.isFinite(pVal)) {
-        predSeries[i] = pVal;
+    if (onTheFlyPredModel) {
+      for (let i = 0; i < records.length; i++) {
         const tMs = records[i].timestamp.getTime();
-        if (tMs >= rangeStartMs && tMs <= rangeEndMs) tier1Count++;
+        const pVal = evaluatePredictionAt(onTheFlyPredModel, tMs);
+        if (Number.isFinite(pVal)) {
+          predSeries[i] = pVal;
+          if (tMs >= rangeStartMs && tMs <= rangeEndMs) tier1Count++;
+        }
       }
-    }
-    if (tier1Count > 0) {
-      sourceLabel = 'Kurva Prediksi Grafik';
+      if (tier1Count > 0) {
+        sourceLabel = `Kurva Prediksi Grafik (${onTheFlyPredModel.sourceSensor})`;
+      }
+    } else {
+      for (let i = 0; i < records.length; i++) {
+        const pVal = records[i].predictedLevel;
+        if (typeof pVal === 'number' && Number.isFinite(pVal)) {
+          predSeries[i] = pVal;
+          const tMs = records[i].timestamp.getTime();
+          if (tMs >= rangeStartMs && tMs <= rangeEndMs) tier1Count++;
+        }
+      }
+      if (tier1Count > 0) {
+        sourceLabel = 'Kurva Prediksi Grafik';
+      }
     }
 
     // Tier 2: Harmonic analysis constants (harmonicResults + z0)
@@ -4954,7 +5390,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
 
       const allValidSamples: PrioritySegmentSample[] = [];
       for (let i = 0; i < records.length; i++) {
-        const v = validCache?.[selectedSensor]?.[i]?.filtered ?? records[i].filtered;
+        const v = validCache?.[targetSensor]?.[i]?.filtered ?? (targetSensor === selectedSensor ? records[i].filtered : undefined) ?? records[i].allSamples?.[targetSensor];
         if (typeof v === 'number' && Number.isFinite(v)) {
           allValidSamples.push({
             index: i,
@@ -4968,7 +5404,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         setFitResult({
           success: false,
           scopeLabel,
-          sensor: selectedSensor,
+          sensor: targetSensor,
           message: 'Tidak ada data valid untuk membentuk prediksi acuan.'
         });
         return;
@@ -5052,7 +5488,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
           setFitResult({
             success: false,
             scopeLabel,
-            sensor: selectedSensor,
+            sensor: targetSensor,
             message: 'Data pengamatan kurang dari 14 hari atau terlalu sedikit dan belum ada model prediksi/harmonik acuan. Jalankan Analisis Harmonik atau zoom ke rentang grafik tertentu terlebih dahulu.'
           });
           return;
@@ -5082,7 +5518,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
       setFitResult({
         success: false,
         scopeLabel,
-        sensor: selectedSensor,
+        sensor: targetSensor,
         message: 'Nilai prediksi tidak tersedia pada rentang grafik yang dipilih.'
       });
       return;
@@ -5095,7 +5531,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
       setFitResult({
         success: true,
         scopeLabel,
-        sensor: selectedSensor,
+        sensor: targetSensor,
         sourceLabel,
         obsMean,
         predMean,
@@ -5106,41 +5542,24 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
       return;
     }
 
-    const tShiftMs = (typeof timeOffset === 'number' ? timeOffset : 0) * 3600000;
+    const effTOffset = sensorTimeOffsets?.[targetSensor] ?? timeOffset ?? 0;
+    const tShiftMs = (typeof effTOffset === 'number' ? effTOffset : 0) * 3600000;
     const newMods = [
       ...modifiers,
       {
         startMs: rangeStartMs - tShiftMs,
         endMs: rangeEndMs - tShiftMs,
-        sensor: selectedSensor,
+        sensor: targetSensor,
         offset,
         scale: 1
       }
     ];
     setModifiers(newMods);
-    runAnalysis(
-      rawData,
-      selectedSensor,
-      verticalOffset,
-      timeOffset,
-      newMods,
-      isDeTiding,
-      combinationSettings,
-      interpolationSettings,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      predSeries
-    );
+    applyModificationWithSensor(targetSensor, newMods, { overridePredictedLevels: predSeries });
     setFitResult({
       success: true,
       scopeLabel,
-      sensor: selectedSensor,
+      sensor: targetSensor,
       sourceLabel,
       obsMean,
       predMean,
@@ -5876,9 +6295,8 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
 
   const handleLegendClick = (e: any) => {
     let key = e.dataKey;
-    if (e.value === "Valid") key = "filtered";
-    else if (e.value === "Sea Level Trend") key = "trendline";
-    else if (e.value === "Predicted") key = "predictedLevel";
+    if (e.value === "Sea Level Trend") key = "trendline";
+    else if (e.value === "Predicted" || (typeof e.value === 'string' && e.value.startsWith("Predicted ("))) key = "predictedLevel";
     else if (e.value === "Combined") key = "combined";
     else if (e.value === "Interpolated") key = "interpolated";
     else if (availableSensors.includes(e.value)) key = e.value;
@@ -5941,6 +6359,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     };
 
     const sampled = [];
+    let oPtr = 0;
     for (let i = startIdx; i <= endIdx; i += step) {
       const r = records[i];
       let bucketRecord = r;
@@ -5963,6 +6382,20 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
           }
         }
 
+        let mergedOutlierSamples = r.outlierSamples ? { ...r.outlierSamples } : undefined;
+        let hasNewOutliers = false;
+        while (oPtr < outlierRecordIndices.length && outlierRecordIndices[oPtr] < i) oPtr++;
+        let oScan = oPtr;
+        while (oScan < outlierRecordIndices.length && outlierRecordIndices[oScan] <= bEnd) {
+          const oRec = records[outlierRecordIndices[oScan]];
+          if (oRec?.outlierSamples) {
+            if (!mergedOutlierSamples) mergedOutlierSamples = {};
+            Object.assign(mergedOutlierSamples, oRec.outlierSamples);
+            hasNewOutliers = true;
+          }
+          oScan++;
+        }
+
         if (!rIsGapMarker) {
           let mergedSamples = r.allSamples ? { ...r.allSamples } : undefined;
           let mergedRaw = r.raw;
@@ -5976,46 +6409,48 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
           let needCombined = checkCombined && !isFiniteNum(mergedCombined);
           let needInterpolated = checkInterpolated && !isFiniteNum(mergedInterpolated);
 
-          if (missingSensors.length > 0 || needRaw || needFiltered || needCombined || needInterpolated) {
+          if (missingSensors.length > 0 || needRaw || needFiltered || needCombined || needInterpolated || hasNewOutliers) {
             const remainingSensors = new Set(missingSensors);
             const bucketStartMs = r.timestamp.getTime();
             let prevCandMs = bucketStartMs;
-            for (let k = i + 1; k <= bEnd; k++) {
-              const cand = records[k];
-              if (!cand) continue;
-              const candMs = cand.timestamp.getTime();
-              if (candMs - prevCandMs > approxDtMs * 2.5 || candMs - bucketStartMs > maxBucketSpanMs) break;
-              prevCandMs = candMs;
-              const candIsGap = !isFiniteNum(cand.raw) && !isFiniteNum(cand.filtered) && !(activeSensorName && isFiniteNum(cand.allSamples?.[activeSensorName]));
-              if (candIsGap) break;
-              if (needRaw && isFiniteNum(cand.raw)) {
-                mergedRaw = cand.raw;
-                needRaw = false;
-              }
-              if (needFiltered && isFiniteNum(cand.filtered)) {
-                mergedFiltered = cand.filtered;
-                needFiltered = false;
-              }
-              if (needCombined && isFiniteNum(cand.combined)) {
-                mergedCombined = cand.combined;
-                needCombined = false;
-              }
-              if (needInterpolated && isFiniteNum(cand.interpolated)) {
-                mergedInterpolated = cand.interpolated;
-                needInterpolated = false;
-              }
-              if (remainingSensors.size > 0 && cand.allSamples) {
-                for (const s of Array.from(remainingSensors)) {
-                  const sv = cand.allSamples[s];
-                  if (isFiniteNum(sv)) {
-                    if (!mergedSamples) mergedSamples = {};
-                    mergedSamples[s] = sv;
-                    remainingSensors.delete(s);
+            if (missingSensors.length > 0 || needRaw || needFiltered || needCombined || needInterpolated) {
+              for (let k = i + 1; k <= bEnd; k++) {
+                const cand = records[k];
+                if (!cand) continue;
+                const candMs = cand.timestamp.getTime();
+                if (candMs - prevCandMs > approxDtMs * 2.5 || candMs - bucketStartMs > maxBucketSpanMs) break;
+                prevCandMs = candMs;
+                const candIsGap = !isFiniteNum(cand.raw) && !isFiniteNum(cand.filtered) && !(activeSensorName && isFiniteNum(cand.allSamples?.[activeSensorName]));
+                if (candIsGap) break;
+                if (needRaw && isFiniteNum(cand.raw)) {
+                  mergedRaw = cand.raw;
+                  needRaw = false;
+                }
+                if (needFiltered && isFiniteNum(cand.filtered)) {
+                  mergedFiltered = cand.filtered;
+                  needFiltered = false;
+                }
+                if (needCombined && isFiniteNum(cand.combined)) {
+                  mergedCombined = cand.combined;
+                  needCombined = false;
+                }
+                if (needInterpolated && isFiniteNum(cand.interpolated)) {
+                  mergedInterpolated = cand.interpolated;
+                  needInterpolated = false;
+                }
+                if (remainingSensors.size > 0 && cand.allSamples) {
+                  for (const s of Array.from(remainingSensors)) {
+                    const sv = cand.allSamples[s];
+                    if (isFiniteNum(sv)) {
+                      if (!mergedSamples) mergedSamples = {};
+                      mergedSamples[s] = sv;
+                      remainingSensors.delete(s);
+                    }
                   }
                 }
-              }
-              if (!needRaw && !needFiltered && !needCombined && !needInterpolated && remainingSensors.size === 0) {
-                break;
+                if (!needRaw && !needFiltered && !needCombined && !needInterpolated && remainingSensors.size === 0) {
+                  break;
+                }
               }
             }
             bucketRecord = {
@@ -6024,9 +6459,15 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
               filtered: mergedFiltered,
               combined: mergedCombined,
               interpolated: mergedInterpolated,
-              allSamples: mergedSamples
+              allSamples: mergedSamples,
+              outlierSamples: mergedOutlierSamples
             };
           }
+        } else if (hasNewOutliers) {
+          bucketRecord = {
+            ...r,
+            outlierSamples: mergedOutlierSamples
+          };
         }
       }
 
@@ -6035,6 +6476,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         ...bucketRecord,
         originalIndex: i,
         timeMs,
+        predictedLevel: onTheFlyPredModel ? evaluatePredictionAt(onTheFlyPredModel, timeMs) : bucketRecord.predictedLevel,
         trendline: buildTrendVal(timeMs, bucketRecord)
       });
 
@@ -6063,7 +6505,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     }
 
     return sampled;
-  }, [records, trend, zoomDomain, availableSensors, selectedSensor, combinationSettings?.enabled, interpolationSettings?.enabled]);
+  }, [records, trend, zoomDomain, availableSensors, selectedSensor, combinationSettings?.enabled, interpolationSettings?.enabled, onTheFlyPredModel, outlierRecordIndices]);
 
   const renderLineDot = (color: string, showAllDots: boolean, opacity: number = 1) => (dotProps: any) => {
     const { cx, cy, index, value, points } = dotProps;
@@ -6113,11 +6555,14 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
   const handleDragAction = () => {
     if (refAreaLeft === refAreaRight || refAreaRight === '') {
       if (dragAction === 'delete' && refAreaLeft) {
-        const ts = Number(refAreaLeft);
-        if (!isNaN(ts)) {
-            const newMods = [...modifiers, { startMs: ts, endMs: ts, sensor: selectedSensor, offset: 0, scale: 1, action: 'delete' as const }];
-            setModifiers(newMods);
-            runAnalysis(rawData, selectedSensor, verticalOffset, timeOffset, newMods, isDeTiding);
+        const targetSensor = getSingleTargetSensorOrWarn();
+        if (targetSensor) {
+          const ts = Number(refAreaLeft);
+          if (!isNaN(ts)) {
+              const newMods = [...modifiers, { startMs: ts, endMs: ts, sensor: targetSensor, offset: 0, scale: 1, action: 'delete' as const }];
+              setModifiers(newMods);
+              applyModificationWithSensor(targetSensor, newMods);
+          }
         }
       }
       setRefAreaLeft('');
@@ -6136,9 +6581,12 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     if (dragAction === 'zoom') {
       setZoomDomain({ start: startMs, end: endMs });
     } else if (dragAction === 'delete') {
-      const newMods = [...modifiers, { startMs, endMs, sensor: selectedSensor, offset: 0, scale: 1, action: 'delete' as const }];
-      setModifiers(newMods);
-      runAnalysis(rawData, selectedSensor, verticalOffset, timeOffset, newMods, isDeTiding);
+      const targetSensor = getSingleTargetSensorOrWarn();
+      if (targetSensor) {
+        const newMods = [...modifiers, { startMs, endMs, sensor: targetSensor, offset: 0, scale: 1, action: 'delete' as const }];
+        setModifiers(newMods);
+        applyModificationWithSensor(targetSensor, newMods);
+      }
     }
     
     setRefAreaLeft('');
@@ -6171,8 +6619,36 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     }));
   };
 
+  const commitGlobalVerticalOffset = (rawStr: string) => {
+    const targetSensor = getSingleTargetSensorOrWarn();
+    if (!targetSensor) return;
+    const parsed = parseFloat(rawStr);
+    const nextVal = Number.isFinite(parsed) ? parsed : 0;
+    const currentApplied = sensorVerticalOffsets?.[targetSensor] ?? 0;
+    if (nextVal === currentApplied && targetSensor === selectedSensor) return;
+    const nextVMap = { ...(sensorVerticalOffsets || {}), [targetSensor]: nextVal };
+    setSensorVerticalOffsets?.(nextVMap);
+    applyModificationWithSensor(targetSensor, modifiers, { vOffset: nextVal, vOffsetsMap: nextVMap });
+    showFeedback(`Global V-Offset ${nextVal >= 0 ? '+' : ''}${nextVal} m diterapkan pada ${targetSensor}.`);
+  };
+
+  const commitGlobalTimeOffset = (rawStr: string) => {
+    const targetSensor = getSingleTargetSensorOrWarn();
+    if (!targetSensor) return;
+    const parsed = parseFloat(rawStr);
+    const nextVal = Number.isFinite(parsed) ? parsed : 0;
+    const currentApplied = sensorTimeOffsets?.[targetSensor] ?? 0;
+    if (nextVal === currentApplied && targetSensor === selectedSensor) return;
+    const nextTMap = { ...(sensorTimeOffsets || {}), [targetSensor]: nextVal };
+    setSensorTimeOffsets?.(nextTMap);
+    applyModificationWithSensor(targetSensor, modifiers, { tOffset: nextVal, tOffsetsMap: nextTMap });
+    showFeedback(`Global T-Offset ${nextVal >= 0 ? '+' : ''}${nextVal} jam diterapkan pada ${targetSensor}.`);
+  };
+
   const applyPartialOffset = () => {
-    if (localOffset === 0) return;
+    const targetSensor = getSingleTargetSensorOrWarn();
+    if (!targetSensor) return;
+    if (!localOffset || Number.isNaN(localOffset) || localOffset === 0) return;
     if (records.length === 0) return;
 
     let startMs, endMs;
@@ -6185,15 +6661,18 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         endMs = records[records.length - 1].timestamp.getTime();
     }
 
-    const newMods = [...modifiers, { startMs, endMs, sensor: selectedSensor, offset: localOffset, scale: 1 }];
+    const newMods = [...modifiers, { startMs, endMs, sensor: targetSensor, offset: localOffset, scale: 1 }];
     setModifiers(newMods);
-    runAnalysis(rawData, selectedSensor, verticalOffset, timeOffset, newMods);
+    applyModificationWithSensor(targetSensor, newMods);
+    const appliedVal = localOffset;
     setLocalOffset(0);
-    alert(`Partial offset diterapkan pada ${zoomDomain ? 'area zoom' : 'seluruh data'}.`);
+    showFeedback(`Partial offset (${appliedVal} m) diterapkan pada ${targetSensor} (${zoomDomain ? 'area zoom' : 'seluruh data'}).`);
   };
 
   const applyLocalTimeOffset = () => {
-    if (localTimeOffset === 0) return;
+    const targetSensor = getSingleTargetSensorOrWarn();
+    if (!targetSensor) return;
+    if (!localTimeOffset || Number.isNaN(localTimeOffset) || localTimeOffset === 0) return;
     if (records.length === 0) return;
 
     let startMs, endMs;
@@ -6206,11 +6685,12 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         endMs = records[records.length - 1].timestamp.getTime();
     }
 
-    const newMods = [...modifiers, { startMs, endMs, sensor: selectedSensor, offset: 0, scale: 1, timeOffset: localTimeOffset }];
+    const newMods = [...modifiers, { startMs, endMs, sensor: targetSensor, offset: 0, scale: 1, timeOffset: localTimeOffset }];
     setModifiers(newMods);
-    runAnalysis(rawData, selectedSensor, verticalOffset, timeOffset, newMods);
+    applyModificationWithSensor(targetSensor, newMods);
+    const appliedVal = localTimeOffset;
     setLocalTimeOffset(0);
-    alert(`Time offset diterapkan pada ${zoomDomain ? 'area zoom' : 'seluruh data'}.`);
+    showFeedback(`Time offset (${appliedVal} jam) diterapkan pada ${targetSensor} (${zoomDomain ? 'area zoom' : 'seluruh data'}).`);
   };
 
   const computePartialOffset = () => {
@@ -6238,12 +6718,14 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         const diff = refMean - targetMean;
         setLocalOffset(parseFloat(diff.toFixed(3)));
     } else {
-        alert("Tidak ada cukup titik data valid dari kedua sensor yang bertumpukan di area ini.");
+        showFeedback("Tidak ada cukup titik data valid dari kedua sensor yang bertumpukan di area ini.");
     }
   };
 
   const applyScaling = () => {
-    if (!scaleReference || !scaleTarget || !scaleFactor) return;
+    const targetSensor = getSingleTargetSensorOrWarn();
+    if (!targetSensor) return;
+    if (!scaleFactor || Number.isNaN(scaleFactor)) return;
     if (records.length === 0) return;
     
     let startMs, endMs;
@@ -6257,22 +6739,24 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         endMs = records[records.length - 1].timestamp.getTime();
     }
 
-    const newMods = [...modifiers, { startMs, endMs, sensor: scaleTarget, offset: 0, scale: scaleFactor, referenceSensor: scaleReference }];
+    const newMods = [...modifiers, { startMs, endMs, sensor: targetSensor, offset: 0, scale: scaleFactor, referenceSensor: scaleReference || undefined }];
     setModifiers(newMods);
-    runAnalysis(rawData, selectedSensor, verticalOffset, timeOffset, newMods);
-    alert(`Faktor skala ${scaleFactor} diterapkan pada ${zoomDomain ? 'area zoom' : 'seluruh data'} untuk sensor ${scaleTarget}`);
+    applyModificationWithSensor(targetSensor, newMods);
+    showFeedback(`Faktor skala ${scaleFactor} diterapkan pada ${zoomDomain ? 'area zoom' : 'seluruh data'} untuk sensor ${targetSensor}.`);
   };
 
   const undoModifier = () => {
       if (modifiers.length === 0) return;
       const newMods = modifiers.slice(0, -1);
       setModifiers(newMods);
-      runAnalysis(rawData, selectedSensor, verticalOffset, timeOffset, newMods);
+      const targetSensor = activeEditSensor || selectedSensor;
+      applyModificationWithSensor(targetSensor, newMods);
   };
 
   const resetModifiers = () => {
       setModifiers([]);
-      runAnalysis(rawData, selectedSensor, verticalOffset, timeOffset, []);
+      const targetSensor = activeEditSensor || selectedSensor;
+      applyModificationWithSensor(targetSensor, []);
   };
 
   const computeScalingFactor = () => {
@@ -6314,10 +6798,10 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
             const scale = Math.sqrt(refVar / targetVar);
             setScaleFactor(parseFloat(scale.toFixed(4)));
         } else {
-            alert("Varian target adalah nol, tidak bisa menghitung rasio.");
+            showFeedback("Varian target adalah nol, tidak bisa menghitung rasio.");
         }
     } else {
-        alert("Tidak ada cukup titik data valid dari kedua sensor yang bertumpukan di area ini.");
+        showFeedback("Tidak ada cukup titik data valid dari kedua sensor yang bertumpukan di area ini.");
     }
   };
 
@@ -6389,13 +6873,24 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     let min = Number.MAX_VALUE;
     let max = -Number.MAX_VALUE;
     displayData.forEach(d => {
-        if (!isNaN(d.raw)) {
-            if (d.raw < min) min = d.raw;
-            if (d.raw > max) max = d.raw;
+        activePlotSensors.forEach((s: string) => {
+            const sv = d.allSamples?.[s];
+            if (typeof sv === 'number' && Number.isFinite(sv)) {
+                if (sv < min) min = sv;
+                if (sv > max) max = sv;
+            }
+        });
+        if (!hiddenLines.predictedLevel && typeof d.predictedLevel === 'number' && Number.isFinite(d.predictedLevel)) {
+            if (d.predictedLevel < min) min = d.predictedLevel;
+            if (d.predictedLevel > max) max = d.predictedLevel;
         }
-        if (!isNaN(d.filtered)) {
-            if (d.filtered < min) min = d.filtered;
-            if (d.filtered > max) max = d.filtered;
+        if (!hiddenLines.combined && typeof d.combined === 'number' && Number.isFinite(d.combined)) {
+            if (d.combined < min) min = d.combined;
+            if (d.combined > max) max = d.combined;
+        }
+        if (!hiddenLines.interpolated && typeof d.interpolated === 'number' && Number.isFinite(d.interpolated)) {
+            if (d.interpolated < min) min = d.interpolated;
+            if (d.interpolated > max) max = d.interpolated;
         }
     });
     if (datums) {
@@ -6416,7 +6911,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         center - (span / vZoom),
         center + (span / vZoom)
     ];
-  }, [displayData, datums, vZoom, yZoomDomain]);
+  }, [displayData, datums, vZoom, yZoomDomain, activePlotSensors, hiddenLines.predictedLevel, hiddenLines.combined, hiddenLines.interpolated]);
 
   latestChartBoundsRef.current = {
     xMin: zoomDomain ? zoomDomain.start : (records[0]?.timestamp?.getTime() || 0),
@@ -6649,13 +7144,28 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                     <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Global V-Offset</label>
                     <input 
                         type="number" step="0.01"
-                        value={verticalOffset === 0 ? '' : verticalOffset}
-                        onChange={(e) => setVerticalOffset(parseFloat(e.target.value) || 0)}
+                        value={vOffsetDraft}
+                        onChange={(e) => {
+                            if (activePlotSensors.length !== 1) {
+                                getSingleTargetSensorOrWarn();
+                                return;
+                            }
+                            setVOffsetDraft(e.target.value);
+                        }}
                         onBlur={() => {
-                            runAnalysis(rawData, selectedSensor, verticalOffset, timeOffset, modifiers, isDeTiding, combinationSettings, interpolationSettings);
+                            if (activePlotSensors.length !== 1) {
+                                setVOffsetDraft(activeVOffsetVal === 0 ? '' : String(activeVOffsetVal));
+                                return;
+                            }
+                            commitGlobalVerticalOffset(vOffsetDraft);
                         }}
                         onKeyDown={(e) => {
                             if (e.key === 'Enter') {
+                                if (activePlotSensors.length !== 1) {
+                                    getSingleTargetSensorOrWarn();
+                                    return;
+                                }
+                                commitGlobalVerticalOffset(vOffsetDraft);
                                 e.currentTarget.blur();
                             }
                         }}
@@ -6667,13 +7177,28 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                     <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Global T-Offset</label>
                     <input 
                         type="number" step="0.5"
-                        value={timeOffset === 0 ? '' : timeOffset}
-                        onChange={(e) => setTimeOffset(parseFloat(e.target.value) || 0)}
+                        value={tOffsetDraft}
+                        onChange={(e) => {
+                            if (activePlotSensors.length !== 1) {
+                                getSingleTargetSensorOrWarn();
+                                return;
+                            }
+                            setTOffsetDraft(e.target.value);
+                        }}
                         onBlur={() => {
-                            runAnalysis(rawData, selectedSensor, verticalOffset, timeOffset, modifiers, isDeTiding, combinationSettings, interpolationSettings);
+                            if (activePlotSensors.length !== 1) {
+                                setTOffsetDraft(activeTOffsetVal === 0 ? '' : String(activeTOffsetVal));
+                                return;
+                            }
+                            commitGlobalTimeOffset(tOffsetDraft);
                         }}
                         onKeyDown={(e) => {
                             if (e.key === 'Enter') {
+                                if (activePlotSensors.length !== 1) {
+                                    getSingleTargetSensorOrWarn();
+                                    return;
+                                }
+                                commitGlobalTimeOffset(tOffsetDraft);
                                 e.currentTarget.blur();
                             }
                         }}
@@ -6858,7 +7383,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                                 setVisibleSensors([...availableSensors]);
                                 setHiddenLines(prev => {
                                     const next = { ...prev };
-                                    availableSensors.forEach(s => { next[s] = false; });
+                                    availableSensors.forEach((s: string) => { next[s] = false; });
                                     return next;
                                 });
                             }}
@@ -6868,7 +7393,14 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                         </button>
                         <span className="text-slate-300">|</span>
                         <button 
-                            onClick={() => setVisibleSensors([])}
+                            onClick={() => {
+                                setVisibleSensors([...availableSensors]);
+                                setHiddenLines(prev => {
+                                    const next = { ...prev };
+                                    availableSensors.forEach((s: string) => { next[s] = true; });
+                                    return next;
+                                });
+                            }}
                             className="text-slate-500 hover:underline px-1"
                         >
                             Reset
@@ -6880,43 +7412,27 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                         const palette = ['#3E9BFE', '#059669', '#ff00ff', '#f59e0b', '#8b5cf6', '#06b6d4', '#ec4899', '#f97316'];
                         const color = palette[idx % palette.length];
                         const isVisible = visibleSensors.includes(s) && !hiddenLines[s];
-                        const isPrimary = s === selectedSensor;
+                        const isSoleActive = activeEditSensor === s;
                         return (
                             <div 
                                 key={s} 
                                 className={cn(
                                     "flex items-center justify-between p-1.5 rounded-lg border transition-all text-xs",
-                                    isPrimary ? "bg-white border-sky-400 shadow-sm" : "bg-white/70 border-slate-200 hover:bg-white"
+                                    isSoleActive ? "bg-white border-emerald-400 shadow-sm" : "bg-white/70 border-slate-200 hover:bg-white"
                                 )}
                             >
                                 <div className="flex items-center gap-2 min-w-0">
                                     <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ backgroundColor: color }} />
-                                    <span className="font-bold text-slate-700 text-[11px] truncate max-w-[85px]" title={s}>{s}</span>
-                                    {isPrimary && (
-                                        <span className="px-1.5 py-0.5 bg-sky-100 text-sky-700 font-black text-[8px] rounded uppercase flex-shrink-0">Utama</span>
+                                    <span className="font-bold text-slate-700 text-[11px] truncate max-w-[100px]" title={s}>{s}</span>
+                                    {isSoleActive && (
+                                        <span className="px-1.5 py-0.5 bg-emerald-100 text-emerald-700 font-black text-[8px] rounded uppercase flex-shrink-0">Target</span>
                                     )}
                                 </div>
                                 <div className="flex items-center gap-1 flex-shrink-0">
-                                    {!isPrimary && onSelectSensor && (
-                                        <button
-                                            onClick={() => onSelectSensor(s)}
-                                            className="px-1.5 py-0.5 text-[9px] font-bold text-slate-500 hover:text-sky-600 hover:bg-sky-50 rounded transition-colors"
-                                            title="Jadikan sensor utama untuk analisis"
-                                        >
-                                            Pilih
-                                        </button>
-                                    )}
                                     <button 
-                                        onClick={() => {
-                                            if (!visibleSensors.includes(s)) {
-                                                setVisibleSensors(prev => [...prev, s]);
-                                                setHiddenLines(prev => ({ ...prev, [s]: false }));
-                                            } else {
-                                                setHiddenLines(prev => ({ ...prev, [s]: !prev[s] }));
-                                            }
-                                        }}
+                                        onClick={() => toggleSensorLine(s)}
                                         className={cn(
-                                            "px-2 py-0.5 rounded text-[9px] font-black transition-all",
+                                            "px-2.5 py-0.5 rounded text-[9px] font-black transition-all",
                                             isVisible ? "bg-emerald-500 text-white shadow-xs" : "bg-slate-200 text-slate-500 hover:bg-slate-300"
                                         )}
                                         title={isVisible ? "Sembunyikan dari grafik" : "Tampilkan pada grafik"}
@@ -6928,6 +7444,18 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                         );
                     })}
                 </div>
+                {availableSensors.length > 1 && (
+                    <div className={cn(
+                        "text-[9px] font-semibold px-2 py-1 rounded-lg border leading-snug",
+                        activePlotSensors.length === 1
+                            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                            : "bg-amber-50 text-amber-700 border-amber-200"
+                    )}>
+                        {activePlotSensors.length === 1
+                            ? `Siap modifikasi/validasi: ${activePlotSensors[0]}`
+                            : "Toggle ON tepat satu sensor saja jika ingin melakukan validasi/modifikasi."}
+                    </div>
+                )}
              </div>
              {availableSensors.length > 1 && (
                  <div className="space-y-1.5 pt-3 border-t border-slate-100">
@@ -7015,7 +7543,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
             <div className="flex bg-slate-100 p-1 rounded-lg border border-slate-200">
               <button onClick={() => setDragAction('zoom')} className={`px-2.5 py-1 text-[10px] font-bold rounded uppercase tracking-wider transition-colors flex items-center gap-1 ${dragAction === 'zoom' ? 'bg-white shadow-sm text-sky-700' : 'text-slate-500 hover:text-slate-700'}`} title="Drag kotak pada grafik untuk Zoom Window (X & Y)"><Scan size={11} /> Zoom Window</button>
               <button onClick={() => setDragAction('pan')} className={`px-2.5 py-1 text-[10px] font-bold rounded uppercase tracking-wider transition-colors flex items-center gap-1 ${dragAction === 'pan' ? 'bg-white shadow-sm text-sky-700' : 'text-slate-500 hover:text-slate-700'}`} title="Geser tampilan grafik"><Move size={11} /> Geser</button>
-              <button onClick={() => setDragAction('delete')} className={`px-2.5 py-1 text-[10px] font-bold rounded uppercase tracking-wider transition-colors ${dragAction === 'delete' ? 'bg-rose-500 shadow-sm text-white' : 'text-slate-500 hover:text-slate-700'}`}>Delete</button>
+              <button onClick={() => { const t = getSingleTargetSensorOrWarn(); if (t) setDragAction('delete'); }} className={`px-2.5 py-1 text-[10px] font-bold rounded uppercase tracking-wider transition-colors ${dragAction === 'delete' ? 'bg-rose-500 shadow-sm text-white' : 'text-slate-500 hover:text-slate-700'}`}>Delete</button>
             </div>
 
             {modifiers.length > 0 && (
@@ -7068,51 +7596,67 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
             </span>
             {availableSensors.map((s: string, idx: number) => {
               const palette = ['#3E9BFE', '#059669', '#ff00ff', '#7c3aed', '#0891b2', '#db2777', '#4b5563', '#1e40af'];
+              const outlierPalette = ['#dc2626', '#e11d48', '#15803d', '#d97706', '#dc2626', '#0d9488', '#dc2626', '#ea580c'];
               const color = palette[idx % palette.length];
+              const flagColor = outlierPalette[idx % outlierPalette.length];
               const isVisible = visibleSensors.includes(s) && !hiddenLines[s];
-              const isPrimary = s === selectedSensor;
+              const isSoleActive = activeEditSensor === s;
+              const sensorOutlierCount = outlierIndicesBySensor[s]?.length || 0;
               return (
-                <div key={s} className="inline-flex items-center rounded-lg border border-slate-200 bg-white shadow-xs overflow-hidden">
-                  <button
-                    onClick={() => {
-                      if (!visibleSensors.includes(s)) {
-                        setVisibleSensors((prev: string[]) => [...prev, s]);
-                        setHiddenLines(prev => ({ ...prev, [s]: false }));
-                      } else {
-                        setHiddenLines(prev => ({ ...prev, [s]: !prev[s] }));
-                      }
-                    }}
-                    className={cn(
-                      "px-2.5 py-1 text-[11px] font-bold flex items-center gap-1.5 transition-all",
-                      isVisible ? "text-slate-800" : "text-slate-400 opacity-40 line-through bg-slate-100"
-                    )}
-                    title={`Klik untuk toggle visibilitas sensor ${s}`}
-                  >
-                    <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ backgroundColor: isVisible ? color : '#94a3b8' }} />
-                    <span>{s}</span>
-                  </button>
-                  {isPrimary ? (
-                    <span className="px-2 py-1 bg-sky-500 text-white text-[9px] font-black uppercase tracking-tight" title="Sensor Utama Analisis">
-                      Utama
-                    </span>
-                  ) : onSelectSensor ? (
-                    <button
-                      onClick={() => onSelectSensor(s)}
-                      className="px-2 py-1 bg-slate-100 hover:bg-sky-100 text-slate-600 hover:text-sky-700 text-[9px] font-bold uppercase transition-colors border-l border-slate-200"
-                      title="Klik untuk jadikan Sensor Utama (Analisis)"
+                <button
+                  key={s}
+                  onClick={() => toggleSensorLine(s)}
+                  className={cn(
+                    "inline-flex items-center rounded-lg border px-2.5 py-1 text-[11px] font-bold gap-1.5 transition-all shadow-xs",
+                    isSoleActive
+                      ? "bg-white border-emerald-400 text-slate-800 ring-1 ring-emerald-200"
+                      : isVisible
+                        ? "bg-white border-slate-200 text-slate-800 hover:border-slate-300"
+                        : "bg-slate-100 border-slate-200 text-slate-400 opacity-55"
+                  )}
+                  title={`Klik untuk toggle ON/OFF garis sensor ${s}`}
+                >
+                  <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ backgroundColor: isVisible ? color : '#94a3b8' }} />
+                  <span className={cn(!isVisible && "line-through")}>{s}</span>
+                  {sensorOutlierCount > 0 && (
+                    <span
+                      className="px-1 py-0.5 rounded bg-white border text-[8px] font-black"
+                      style={{ color: flagColor, borderColor: flagColor }}
+                      title={`${sensorOutlierCount} titik terdeteksi sebagai Flag Outlier`}
                     >
-                      Pilih
-                    </button>
-                  ) : null}
-                </div>
+                      ✕ {sensorOutlierCount}
+                    </span>
+                  )}
+                  <span className={cn(
+                    "ml-0.5 px-1.5 py-0.5 rounded text-[8px] font-black uppercase tracking-tight",
+                    isVisible ? "bg-emerald-500 text-white" : "bg-slate-200 text-slate-500"
+                  )}>
+                    {isVisible ? 'ON' : 'OFF'}
+                  </span>
+                </button>
               );
             })}
+            {availableSensors.length > 0 && (
+              <span className={cn(
+                "text-[10px] font-bold px-2 py-1 rounded-lg border",
+                activePlotSensors.length === 1
+                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                  : activePlotSensors.length > 1
+                    ? "bg-amber-50 text-amber-700 border-amber-200"
+                    : "bg-rose-50 text-rose-700 border-rose-200"
+              )}>
+                {activePlotSensors.length === 1
+                  ? `Aktif Edit/Validasi: ${activePlotSensors[0]}`
+                  : activePlotSensors.length > 1
+                    ? `${activePlotSensors.length} sensor ON — Sisakan 1 sensor ON untuk validasi/modifikasi`
+                    : "0 sensor ON — Aktifkan 1 sensor"}
+              </span>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-[10px] font-black text-slate-500 uppercase tracking-wider">Garis Analisis:</span>
             {[
-              { key: 'filtered', label: 'Valid', color: '#ec7017' },
               { key: 'predictedLevel', label: 'Predicted', color: '#0a0a0a' },
               { key: 'trendline', label: 'Sea Level Trend', color: '#ef4444' },
               { key: 'combined', label: 'Combined', color: '#F5BF03' },
@@ -7136,6 +7680,21 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                 </button>
               );
             })}
+            {availableSensors.length > 0 && (
+              <div className="inline-flex items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2 py-1 shadow-xs">
+                <span className="text-[9px] font-black text-slate-400 uppercase tracking-wider">Acuan Predicted:</span>
+                <select
+                  value={predRefSensorName}
+                  onChange={(e) => setPredictionSourceSensor?.(e.target.value)}
+                  className="text-[10px] font-bold text-slate-800 bg-transparent outline-none cursor-pointer pr-1"
+                  title="Pilih sensor acuan untuk membuat garis Predicted on-the-fly"
+                >
+                  {availableSensors.map((s: string) => (
+                    <option key={s} value={s}>{s}</option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
         </div>
 
@@ -7203,10 +7762,12 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
               <button 
                 className="w-full text-left px-4 py-2.5 font-bold text-sky-700 bg-sky-50/80 hover:bg-sky-100 hover:text-sky-900 transition-colors flex items-center gap-2.5 border-b border-slate-200/80"
                 onClick={() => {
-                  if (onNavigateToValidate) {
-                    onNavigateToValidate();
-                  }
+                  const targetSensor = getSingleTargetSensorOrWarn();
                   setContextMenu(null);
+                  if (!targetSensor) return;
+                  if (onNavigateToValidate) {
+                    onNavigateToValidate(targetSensor);
+                  }
                 }}
               >
                 <Search size={14} className="text-sky-600" />
@@ -7295,6 +7856,9 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
               <button 
                 className="w-full text-left px-4 py-2 font-semibold text-slate-700 hover:bg-slate-100 hover:text-rose-600 transition-colors flex items-center gap-2"
                 onClick={() => {
+                  const targetSensor = getSingleTargetSensorOrWarn();
+                  setContextMenu(null);
+                  if (!targetSensor) return;
                   let startMs, endMs;
                   if (zoomDomain) {
                       startMs = zoomDomain.start;
@@ -7304,11 +7868,10 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                       endMs = records[records.length - 1].timestamp.getTime();
                   }
                   if (startMs !== undefined && endMs !== undefined) {
-                      const newMods = [...modifiers, { startMs, endMs, sensor: selectedSensor, offset: 0, scale: 1, action: 'delete' as const }];
+                      const newMods = [...modifiers, { startMs, endMs, sensor: targetSensor, offset: 0, scale: 1, action: 'delete' as const }];
                       setModifiers(newMods);
-                      runAnalysis(rawData, selectedSensor, verticalOffset, timeOffset, newMods, isDeTiding);
+                      applyModificationWithSensor(targetSensor, newMods);
                   }
-                  setContextMenu(null);
                 }}
               >
                 <span>Delete</span>
@@ -7415,11 +7978,13 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                 }}
                 onClick={(e: any) => {
                     if (dragAction === 'delete' && e && e.activeLabel) {
+                        const targetSensor = getSingleTargetSensorOrWarn();
+                        if (!targetSensor) return;
                         const ts = Number(e.activeLabel);
                         if (!isNaN(ts)) {
-                            const newMods = [...modifiers, { startMs: ts, endMs: ts, sensor: selectedSensor, offset: 0, scale: 1, action: 'delete' as const }];
+                            const newMods = [...modifiers, { startMs: ts, endMs: ts, sensor: targetSensor, offset: 0, scale: 1, action: 'delete' as const }];
                             setModifiers(newMods);
-                            runAnalysis(rawData, selectedSensor, verticalOffset, timeOffset, newMods, isDeTiding);
+                            applyModificationWithSensor(targetSensor, newMods);
                         }
                     }
                 }}
@@ -7456,23 +8021,11 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                       <div className="bg-white/95 backdrop-blur-sm border border-slate-200 p-3 rounded-xl shadow-lg ring-1 ring-black/5 pointer-events-none min-w-[200px]">
                         <p className="font-bold text-slate-700 text-xs mb-2 pb-2 border-b border-slate-100">Waktu: {formatUTC(new Date(Number(label)), 'dd/MM/yyyy HH:mm:ss')}</p>
                         <div className="space-y-2 w-full">
-                          {data.filtered !== undefined && !isNaN(data.filtered) && (
-                              <div className="flex items-center justify-between gap-6 text-[11px]">
-                                <div className="flex items-center gap-2">
-                                  <div className="w-2.5 h-2.5 rounded-sm bg-[#ec7017]" />
-                                  <span className="font-semibold text-slate-600">Valid</span>
-                                </div>
-                                <span className="font-bold text-slate-800 font-mono">
-                                  {data.filtered.toFixed(3)} m
-                                </span>
-                              </div>
-                          )}
-
                           {data.predictedLevel !== undefined && !isNaN(data.predictedLevel) && (
                               <div className="flex items-center justify-between gap-6 text-[11px]">
                                 <div className="flex items-center gap-2">
                                   <div className="w-2.5 h-2.5 rounded-sm bg-[#0a0a0a]" />
-                                  <span className="font-semibold text-slate-600">Predicted</span>
+                                  <span className="font-semibold text-slate-600">Predicted ({predRefSensorName})</span>
                                 </div>
                                 <span className="font-bold text-slate-800 font-mono">
                                   {data.predictedLevel.toFixed(3)} m
@@ -7504,18 +8057,37 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                             </div>
                           )}
                           
-                          {visibleSensors.map((s, idx) => {
+                          {visibleSensors.filter((s: string) => !hiddenLines[s]).map((s: string) => {
                              const palette = ['#3E9BFE', '#059669', '#ff00ff', '#7c3aed', '#0891b2', '#db2777', '#4b5563', '#1e40af'];
-                             const color = palette[availableSensors.indexOf(s) % palette.length];
+                             const outlierPalette = ['#dc2626', '#e11d48', '#15803d', '#d97706', '#dc2626', '#0d9488', '#dc2626', '#ea580c'];
+                             const sIdx = availableSensors.indexOf(s);
+                             const color = palette[sIdx % palette.length];
+                             const flagColor = outlierPalette[sIdx % outlierPalette.length];
+                             const isValidated = !!(sensorPembersihanActive?.[s] || sensorFilterActive?.[s]);
+                             const outlierVal = data.outlierSamples?.[s];
+                             const hasOutlierFlag = typeof outlierVal === 'number' && Number.isFinite(outlierVal);
                              return (
-                               <div key={s} className="flex items-center justify-between gap-6 text-[11px]">
-                                 <div className="flex items-center gap-2">
-                                   <div className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: color }} />
-                                   <span className="font-semibold text-slate-600">{s} (Raw)</span>
+                               <div key={s} className="space-y-1">
+                                 <div className="flex items-center justify-between gap-6 text-[11px]">
+                                   <div className="flex items-center gap-2">
+                                     <div className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: color }} />
+                                     <span className="font-semibold text-slate-600">
+                                       {s}{isValidated ? ' (Valid)' : ''}
+                                     </span>
+                                   </div>
+                                   <span className="font-bold text-slate-800 font-mono">
+                                     {typeof data.allSamples?.[s] === 'number' && !isNaN(data.allSamples[s]) ? `${data.allSamples[s].toFixed(3)} m` : (hasOutlierFlag ? 'Outlier (Dibuang)' : 'NaN')}
+                                   </span>
                                  </div>
-                                 <span className="font-bold text-slate-800 font-mono">
-                                   {typeof data.allSamples?.[s] === 'number' ? data.allSamples[s].toFixed(3) : 'NaN'} m
-                                 </span>
+                                 {hasOutlierFlag && (
+                                   <div
+                                     className="flex items-center justify-between gap-6 text-[10px] pl-4 bg-slate-50 px-1.5 py-0.5 rounded border"
+                                     style={{ color: flagColor, borderColor: flagColor }}
+                                   >
+                                     <span className="font-bold">✕ Flag Outlier ({s})</span>
+                                     <span className="font-bold font-mono">{outlierVal.toFixed(3)} m</span>
+                                   </div>
+                                 )}
                                </div>
                              );
                           })}
@@ -7545,9 +8117,11 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                 onClick={handleLegendClick}
                 formatter={(value: string) => {
                   let isHidden = false;
-                  if (value === "Valid") isHidden = !!hiddenLines["filtered"];
-                  else if (value === "Predicted") isHidden = !!hiddenLines["predictedLevel"];
-                  else if (value === "Combined") isHidden = !!hiddenLines["combined"];
+                  let displayLabel = value;
+                  if (value === "Predicted") {
+                    isHidden = !!hiddenLines["predictedLevel"];
+                    displayLabel = predRefSensorName ? `Predicted (${predRefSensorName})` : "Predicted";
+                  } else if (value === "Combined") isHidden = !!hiddenLines["combined"];
                   else if (value === "Interpolated") isHidden = !!hiddenLines["interpolated"];
                   else if (value === "Sea Level Trend") isHidden = !!hiddenLines["trendline"];
                   else if (availableSensors.includes(value)) {
@@ -7555,7 +8129,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                   }
                   return (
                     <span className={cn("transition-all select-none", isHidden ? "line-through text-slate-400 opacity-40" : "text-slate-700")}>
-                      {value} {value === selectedSensor ? "(Utama)" : ""}
+                      {displayLabel}{activeEditSensor === value ? " (Aktif)" : ""}
                     </span>
                   );
                 }}
@@ -7619,11 +8193,77 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                     />
                   );
               })}
+              {availableSensors.map((sensor, idx) => {
+                  const outlierPalette = ['#dc2626', '#e11d48', '#15803d', '#d97706', '#dc2626', '#0d9488', '#dc2626', '#ea580c'];
+                  const flagColor = outlierPalette[idx % outlierPalette.length];
+                  if (!visibleSensors.includes(sensor) || hiddenLines[sensor] || !(outlierIndicesBySensor[sensor]?.length > 0)) return null;
+                  return (
+                    <Line
+                      key={`outlier_flag_${sensor}`}
+                      legendType="none"
+                      stroke="none"
+                      strokeWidth={0}
+                      dataKey={(d: any) => {
+                        const ov = d?.outlierSamples?.[sensor];
+                        if (typeof ov !== 'number' || !Number.isFinite(ov)) return null;
+                        if (Array.isArray(yDomain) && typeof yDomain[0] === 'number' && typeof yDomain[1] === 'number') {
+                          const pad = (yDomain[1] - yDomain[0]) * 0.03;
+                          if (ov > yDomain[1]) return yDomain[1] - pad;
+                          if (ov < yDomain[0]) return yDomain[0] + pad;
+                        }
+                        return ov;
+                      }}
+                      dot={(dotProps: any) => {
+                        const { cx, cy, payload, value } = dotProps;
+                        const rawOv = payload?.outlierSamples?.[sensor];
+                        if (
+                          typeof rawOv !== 'number' ||
+                          !Number.isFinite(rawOv) ||
+                          typeof value !== 'number' ||
+                          !Number.isFinite(value) ||
+                          typeof cx !== 'number' ||
+                          !Number.isFinite(cx) ||
+                          typeof cy !== 'number' ||
+                          !Number.isFinite(cy)
+                        ) {
+                          return null;
+                        }
+                        const isAbove = Array.isArray(yDomain) && typeof yDomain[1] === 'number' && rawOv > yDomain[1];
+                        const isBelow = Array.isArray(yDomain) && typeof yDomain[0] === 'number' && rawOv < yDomain[0];
+                        const r = 4.5;
+                        return (
+                          <g>
+                            <path
+                              d={`M ${cx - r} ${cy - r} L ${cx + r} ${cy + r} M ${cx + r} ${cy - r} L ${cx - r} ${cy + r}`}
+                              stroke="#ffffff"
+                              strokeWidth={4}
+                              strokeLinecap="round"
+                            />
+                            <path
+                              d={`M ${cx - r} ${cy - r} L ${cx + r} ${cy + r} M ${cx + r} ${cy - r} L ${cx - r} ${cy + r}`}
+                              stroke={flagColor}
+                              strokeWidth={2.2}
+                              strokeLinecap="round"
+                            />
+                            {isAbove && (
+                              <polygon points={`${cx},${cy - 10} ${cx - 3.5},${cy - 6} ${cx + 3.5},${cy - 6}`} fill={flagColor} />
+                            )}
+                            {isBelow && (
+                              <polygon points={`${cx},${cy + 10} ${cx - 3.5},${cy + 6} ${cx + 3.5},${cy + 6}`} fill={flagColor} />
+                            )}
+                          </g>
+                        );
+                      }}
+                      activeDot={false}
+                      isAnimationActive={false}
+                      connectNulls={false}
+                    />
+                  );
+              })}
               <Line hide={hiddenLines.predictedLevel} type="monotone" dataKey="predictedLevel" stroke="#0a0a0a" strokeWidth={1.5} dot={renderLineDot('#0a0a0a', false)} name="Predicted" isAnimationActive={false} connectNulls={false} />
               <Line hide={hiddenLines.trendline} type="monotone" dataKey="trendline" stroke="#ef4444" strokeWidth={2} strokeDasharray="5 5" dot={false} name="Sea Level Trend" isAnimationActive={false} connectNulls={false} />
               <Line hide={hiddenLines.interpolated} type="monotone" dataKey="interpolated" stroke="#800000" strokeWidth={2} dot={renderLineDot('#800000', false)} name="Interpolated" isAnimationActive={false} connectNulls={false} />
               <Line hide={hiddenLines.combined} type="monotone" dataKey="combined" stroke="#F5BF03" strokeWidth={2} dot={renderLineDot('#F5BF03', false)} name="Combined" isAnimationActive={false} connectNulls={false} />
-              <Line hide={hiddenLines.filtered} type="monotone" dataKey="filtered" stroke="#ec7017" strokeOpacity={0.80} strokeWidth={2.5} dot={renderLineDot('#ec7017', false, 0.8)} name="Valid" isAnimationActive={false} />
               
               <Brush 
                 {...{data: brushData} as any}
@@ -7823,6 +8463,49 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                         </div>
                     </div>
                 </div>
+            </div>
+        )}
+
+        {/* --- Single-Sensor Validation/Modification Warning Modal --- */}
+        {modificationWarning && (
+            <div className="fixed inset-0 bg-slate-900/45 backdrop-blur-sm z-[120] flex items-center justify-center p-4">
+                <div className="bg-white rounded-3xl w-full max-w-md shadow-2xl overflow-hidden border border-amber-200 animate-in zoom-in-95 duration-200">
+                    <div className="p-5 border-b border-amber-100 flex justify-between items-center bg-amber-50/80">
+                        <h3 className="text-sm font-black text-amber-900 uppercase tracking-tight flex items-center gap-2">
+                            <AlertCircle size={18} className="text-amber-600" />
+                            <span>Peringatan Validasi / Modifikasi</span>
+                        </h3>
+                        <button onClick={() => setModificationWarning(null)} className="text-amber-700 hover:text-rose-600 hover:bg-amber-100 p-1.5 rounded-xl transition-colors">
+                            <X size={18} />
+                        </button>
+                    </div>
+                    <div className="p-6 space-y-4">
+                        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-sm font-bold text-amber-900 leading-relaxed whitespace-pre-wrap">
+                            {modificationWarning}
+                        </div>
+                        {activePlotSensors.length > 1 && (
+                            <p className="text-xs text-slate-600 leading-relaxed">
+                                Sensor aktif saat ini ({activePlotSensors.length}): <span className="font-bold text-slate-800">{activePlotSensors.join(', ')}</span>. Matikan (toggle <span className="font-bold">OFF</span>) garis sensor lainnya pada grafik hingga tersisa 1 sensor saja.
+                            </p>
+                        )}
+                        <div className="flex justify-end">
+                            <button
+                                onClick={() => setModificationWarning(null)}
+                                className="px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition-colors shadow-sm"
+                            >
+                                Mengerti
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        )}
+
+        {/* --- Non-Blocking Action Feedback Toast --- */}
+        {actionFeedback && (
+            <div className="fixed bottom-5 right-5 z-[110] bg-slate-900 text-white px-4 py-3 rounded-2xl shadow-xl border border-slate-700 flex items-center gap-2.5 text-xs font-semibold animate-in slide-in-from-bottom-2 duration-200 max-w-sm">
+                <Check size={16} className="text-emerald-400 shrink-0" />
+                <span>{actionFeedback}</span>
             </div>
         )}
 
