@@ -1603,7 +1603,7 @@ export default function App() {
             raw: isNaN(valRaw) ? NaN : Math.round(valRaw * 1000) / 1000,
             combined: NaN, // will be computed after outlier detection
             allSamples,
-            filtered: 0,
+            filtered: NaN,
             interpolated: NaN,
             isOutlier: false
           });
@@ -1662,7 +1662,7 @@ export default function App() {
                             timestamp: new Date(prevTs + m * dt),
                             raw: NaN,
                             combined: NaN,
-                            filtered: 0,
+                            filtered: NaN,
                             interpolated: NaN,
                             isOutlier: false
                         });
@@ -1672,7 +1672,7 @@ export default function App() {
                         timestamp: new Date(prevTs + dt),
                         raw: NaN,
                         combined: NaN,
-                        filtered: 0,
+                        filtered: NaN,
                         interpolated: NaN,
                         isOutlier: false
                     });
@@ -1680,7 +1680,7 @@ export default function App() {
                         timestamp: new Date(snappedTs - dt),
                         raw: NaN,
                         combined: NaN,
-                        filtered: 0,
+                        filtered: NaN,
                         interpolated: NaN,
                         isOutlier: false
                     });
@@ -5848,8 +5848,8 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
       if (sName === selectedSensor) {
         return r.filtered ?? r.waterLevel;
       }
-      const v = validCache?.[sName]?.[i]?.filtered;
-      if (typeof v === 'number' && !isNaN(v)) return v;
+      const cachedEntry = validCache?.[sName]?.[i];
+      if (cachedEntry) return cachedEntry.filtered;
       return r.allSamples?.[sName];
     }
     if (k.endsWith(' (Combined)')) {
@@ -5936,7 +5936,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     interpKey: string | null
   ) => {
     const formatFloatSql = (val: any) => {
-      if (typeof val !== 'number' || isNaN(val) || val === 999 || val === -999) return 'NULL';
+      if (typeof val !== 'number' || !Number.isFinite(val) || val === 999 || val === -999 || val === 9999 || val === -9999) return 'NULL';
       return Number(val.toFixed(3)).toString();
     };
 
@@ -5951,7 +5951,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     const s1Val = s1Key ? getDbRecordVal(r, globalIdx, s1Key) : null;
     const s2Val = s2Key ? getDbRecordVal(r, globalIdx, s2Key) : null;
     const s3Val = s3Key ? getDbRecordVal(r, globalIdx, s3Key) : null;
-    const predVal = typeof r.predictedLevel === 'number' && !isNaN(r.predictedLevel) ? r.predictedLevel : null;
+    const predVal = typeof r.predictedLevel === 'number' && Number.isFinite(r.predictedLevel) ? r.predictedLevel : null;
 
     const isNumericType = (t: string) => /int|float|double|decimal|numeric/i.test(t || '');
     const isStringType = (t: string) => /char|text|enum|set/i.test(t || '');
@@ -5968,31 +5968,22 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         return `'${dtStr}'`;
       }
       if (lower === 'combination') {
-        const cSql = formatFloatSql(combVal);
-        return cSql === 'NULL' && col.Null === 'NO' ? '0' : cSql;
+        return formatFloatSql(combVal);
       }
       if (lower === 'interpolation' || lower === 'intp') {
-        const iSql = formatFloatSql(interpVal);
-        if (iSql === 'NULL') {
-          return col.Null === 'NO' ? '0' : 'NULL';
-        }
-        return iSql;
+        return formatFloatSql(interpVal);
       }
       if (lower === 'sensor1') {
-        const v = formatFloatSql(s1Val);
-        return v === 'NULL' && col.Null === 'NO' ? '0' : v;
+        return formatFloatSql(s1Val);
       }
       if (lower === 'sensor2') {
-        const v = formatFloatSql(s2Val);
-        return v === 'NULL' && col.Null === 'NO' ? '0' : v;
+        return formatFloatSql(s2Val);
       }
       if (lower === 'sensor3') {
-        const v = formatFloatSql(s3Val);
-        return v === 'NULL' && col.Null === 'NO' ? '0' : v;
+        return formatFloatSql(s3Val);
       }
       if (lower === 'prediction') {
-        const v = formatFloatSql(predVal);
-        return v === 'NULL' && col.Null === 'NO' ? '0' : v;
+        return formatFloatSql(predVal);
       }
       if (lower === 'createdata' || lower === 'createdate' || lower === 'last_update' || lower === 'lastupdate') {
         return `'${nowUtcStr}'`;
@@ -6012,8 +6003,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         return cleanSk === lower;
       });
       if (matchedSelectedSensor) {
-        const v = formatFloatSql(getDbRecordVal(r, globalIdx, matchedSelectedSensor));
-        return v === 'NULL' && col.Null === 'NO' ? '0' : v;
+        return formatFloatSql(getDbRecordVal(r, globalIdx, matchedSelectedSensor));
       }
       if (col.Default !== null && col.Default !== undefined) {
         return isNumericType(col.Type) ? String(col.Default) : `'${String(col.Default).replace(/'/g, "''")}'`;
@@ -6284,6 +6274,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         `Berhasil mengekspor ${totalCount.toLocaleString()} baris data ke tabel ${dbTargetTable}` +
         (creds.host ? ` (Server: ${creds.host})` : '!')
       );
+      void fetchTargetTableSchema(dbTargetTable, creds);
     } catch (err: any) {
       setDirectExportError(err.message || 'Terjadi kesalahan jaringan atau server saat mengekspor ke database.');
     } finally {
@@ -8782,29 +8773,23 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                     </div>
                     <div className="bg-white p-2 rounded-xl border border-slate-200 shadow-xs">
                       <div className="text-[9px] font-bold text-slate-400 uppercase">{dbTargetTable === 'validdata' ? 'Intp' : 'Interpolation'}</div>
-                      {(() => {
-                        const interpColMeta = getActiveValidDataSchemaColumns().find((c: any) => {
-                          const fl = c.Field.toLowerCase();
-                          return fl === 'intp' || fl === 'interpolation';
-                        });
-                        const fallbackDisp = interpColMeta?.Null === 'NO' ? '0.0 (NOT NULL)' : 'NULL';
-                        return (
-                          <div className="font-mono font-bold text-rose-700 truncate mt-0.5" title={selectedInterpolatedKeys[0] || fallbackDisp}>
-                            {selectedInterpolatedKeys[0] || <span className="text-slate-300 font-normal">{fallbackDisp}</span>}
-                          </div>
-                        );
-                      })()}
+                      <div className="font-mono font-bold text-rose-700 truncate mt-0.5" title={selectedInterpolatedKeys[0] || 'NULL'}>
+                        {selectedInterpolatedKeys[0] || <span className="text-slate-300 font-normal">NULL</span>}
+                      </div>
                     </div>
                   </div>
                   {(() => {
                     const activeCols = getActiveValidDataSchemaColumns();
-                    const interpColMeta = activeCols.find((c: any) => c.Field.toLowerCase() === 'interpolation' || c.Field.toLowerCase() === 'intp');
+                    const notNullDataCols = activeCols.filter((c: any) => {
+                      const fl = c.Field.toLowerCase();
+                      return ['intp', 'interpolation', 'combination', 'sensor1', 'sensor2', 'sensor3', 'prediction'].includes(fl) && c.Null === 'NO';
+                    });
                     return (
                       <>
-                        {interpColMeta?.Null === 'NO' && (
+                        {notNullDataCols.length > 0 && (
                           <div className="mt-2 p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[10.5px] text-amber-900 leading-relaxed flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                             <div>
-                              <strong>Catatan Skema DB:</strong> Kolom <code className="font-mono font-bold">{interpColMeta.Field}</code> pada tabel <code className="font-mono font-bold">{dbTargetTable}</code> di database Anda saat ini bertipe <code className="font-mono font-bold">NOT NULL</code>, sehingga sisa gap yang belum terinterpolasi akan ditulis sebagai <code className="font-mono font-bold">0</code> (berbeda dengan <code className="font-mono font-bold">combination</code> yang mengizinkan <code className="font-mono font-bold">NULL</code>).
+                              <strong>Catatan Skema DB:</strong> Kolom <code className="font-mono font-bold">{notNullDataCols.map(c => c.Field).join(', ')}</code> pada tabel <code className="font-mono font-bold">{dbTargetTable}</code> saat ini bertipe <code className="font-mono font-bold">NOT NULL</code> (MySQL dapat mengubah <code className="font-mono font-bold">NULL</code> menjadi <code className="font-mono font-bold">0</code>). Ekspor langsung otomatis mengubahnya ke <code className="font-mono font-bold">DEFAULT NULL</code> agar gap kosong tetap <code className="font-mono font-bold">NULL</code>.
                             </div>
                             {isDbConnected && (
                               <button
@@ -8813,7 +8798,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                                 onClick={handleMakeInterpNullable}
                                 className="shrink-0 px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-[10px] font-bold transition-colors disabled:opacity-60"
                               >
-                                {isUpdatingNullableCol ? 'Mengubah...' : `Ubah ${interpColMeta.Field} ke DEFAULT NULL`}
+                                {isUpdatingNullableCol ? 'Mengubah...' : 'Ubah ke DEFAULT NULL'}
                               </button>
                             )}
                           </div>
