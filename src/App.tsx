@@ -1386,16 +1386,17 @@ export default function App() {
               endGap++;
           }
           const gapLength = endGap - startGap;
+          const actualGapMs = (startGap > 0 && endGap < updated.length)
+              ? (updated[endGap].timestamp.getTime() - updated[startGap - 1].timestamp.getTime() - stepMs)
+              : gapLength * stepMs;
+          const isCompressedGap = (startGap > 0 && endGap < updated.length) && actualGapMs > Math.max(2880 * stepMs, gapLength * stepMs * 4);
           const gapDurationMins = (startGap > 0 && endGap < updated.length)
-              ? Math.max(
-                  gapLength * stepMins,
-                  (updated[endGap].timestamp.getTime() - updated[startGap - 1].timestamp.getTime() - stepMs) / 60000
-                )
+              ? Math.max(gapLength * stepMins, actualGapMs / 60000)
               : gapLength * stepMins;
 
           const prevVal = startGap > 0 ? interpolatedStream[startGap - 1] : NaN;
           const nextVal = endGap < updated.length ? interpolatedStream[endGap] : NaN;
-          const withinGapLimit = settings.maxGapMinutes <= 0 || gapDurationMins <= settings.maxGapMinutes;
+          const withinGapLimit = !isCompressedGap && (settings.maxGapMinutes <= 0 || gapDurationMins <= settings.maxGapMinutes);
 
           if (Number.isFinite(prevVal) && Number.isFinite(nextVal) && withinGapLimit) {
               const xPoints: number[] = [];
@@ -1628,31 +1629,67 @@ export default function App() {
         }
         dts.sort((a,b) => a - b);
         let dt = dts.length > 0 ? dts[Math.floor(dts.length / 2)] : 60000;
-        if (!dt || isNaN(dt) || dt <= 0) dt = 60000;
+        if (!dt || isNaN(dt) || dt < 1000) dt = 60000;
 
+        // Deduplicate samples falling into the same dt grid bin and emit gap markers without materializing millions of NaN rows across huge 2-range gaps
+        const maxMaterializeSteps = Math.min(2880, Math.max(360, Math.ceil((Math.max(interpSettings?.maxGapMinutes || 0, 360) * 60000) / dt)));
         const regularized: TideRecord[] = [];
-        let currIdx = 0;
         const startT = processed[0]?.timestamp?.getTime() || 0;
-        const endT = processed[processed.length - 1]?.timestamp?.getTime() || 0;
 
-        for (let t = startT; t <= endT; t += dt) {
-            while (currIdx < processed.length && processed[currIdx].timestamp.getTime() < t - dt / 2) {
-                currIdx++;
-            }
-            if (currIdx < processed.length && Math.abs(processed[currIdx].timestamp.getTime() - t) <= dt / 2) {
-                const rec = processed[currIdx];
-                rec.timestamp = new Date(t);
+        for (let i = 0; i < processed.length; i++) {
+            const rec = processed[i];
+            const rawTs = rec.timestamp.getTime();
+            const stepIndex = Math.round((rawTs - startT) / dt);
+            const snappedTs = startT + stepIndex * dt;
+            rec.timestamp = new Date(snappedTs);
+
+            if (regularized.length === 0) {
                 regularized.push(rec);
-            } else {
-                regularized.push({
-                    timestamp: new Date(t),
-                    raw: NaN,
-                    combined: NaN,
-                    filtered: 0,
-                    interpolated: NaN,
-                    isOutlier: false
-                });
+                continue;
             }
+
+            const prev = regularized[regularized.length - 1];
+            const prevTs = prev.timestamp.getTime();
+            if (snappedTs <= prevTs) {
+                if (isNaN(prev.raw) && !isNaN(rec.raw)) {
+                    regularized[regularized.length - 1] = rec;
+                }
+                continue;
+            }
+
+            const missingSteps = Math.round((snappedTs - prevTs) / dt) - 1;
+            if (missingSteps > 0) {
+                if (missingSteps <= maxMaterializeSteps) {
+                    for (let m = 1; m <= missingSteps; m++) {
+                        regularized.push({
+                            timestamp: new Date(prevTs + m * dt),
+                            raw: NaN,
+                            combined: NaN,
+                            filtered: 0,
+                            interpolated: NaN,
+                            isOutlier: false
+                        });
+                    }
+                } else {
+                    regularized.push({
+                        timestamp: new Date(prevTs + dt),
+                        raw: NaN,
+                        combined: NaN,
+                        filtered: 0,
+                        interpolated: NaN,
+                        isOutlier: false
+                    });
+                    regularized.push({
+                        timestamp: new Date(snappedTs - dt),
+                        raw: NaN,
+                        combined: NaN,
+                        filtered: 0,
+                        interpolated: NaN,
+                        isOutlier: false
+                    });
+                }
+            }
+            regularized.push(rec);
         }
         processed = regularized;
         if (processed.length === 0) {
@@ -6060,6 +6097,8 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     const maxPoints = 2000;
     const step = count > maxPoints ? Math.ceil(count / maxPoints) : 1;
     const t0 = records[0].timestamp.getTime();
+    const approxDtMs = records.length > 1 ? Math.max(1000, records[1].timestamp.getTime() - t0) : 60000;
+    const maxBucketSpanMs = approxDtMs * step * 2.5;
     const checkCombined = !!combinationSettings?.enabled;
     const checkInterpolated = !!interpolationSettings?.enabled;
     
@@ -6087,9 +6126,11 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
 
         if (missingSensors.length > 0 || needRaw || needFiltered || needCombined || needInterpolated) {
           const remainingSensors = new Set(missingSensors);
+          const bucketStartMs = r.timestamp.getTime();
           for (let k = i + 1; k <= bEnd; k++) {
             const cand = records[k];
             if (!cand) continue;
+            if (cand.timestamp.getTime() - bucketStartMs > maxBucketSpanMs) break;
             if (needRaw && typeof cand.raw === 'number' && Number.isFinite(cand.raw)) {
               mergedRaw = cand.raw;
               needRaw = false;

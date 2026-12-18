@@ -157,6 +157,11 @@ export default function ConnectView({
   const [startDate, setStartDate] = useState('2025-01-01T00:00');
   const [endDate, setEndDate] = useState('2026-01-01T00:00');
   const [activePreset, setActivePreset] = useState<string>('year_2025');
+  const [useSecondRange, setUseSecondRange] = useState<boolean>(false);
+  const [startDate2, setStartDate2] = useState('2024-01-01T00:00');
+  const [endDate2, setEndDate2] = useState('2025-01-01T00:00');
+  const [activePreset2, setActivePreset2] = useState<string>('year_2024');
+  const [useIntervalFilter, setUseIntervalFilter] = useState<boolean>(true);
   const [intervalPreset, setIntervalPreset] = useState<string>('60');
   const [intervalMinutesInput, setIntervalMinutesInput] = useState<string>('60');
   const [targetMinuteInput, setTargetMinuteInput] = useState<string>('0');
@@ -176,29 +181,34 @@ export default function ConnectView({
   const [successMsg, setSuccessMsg] = useState('');
   const [connStatus, setConnStatus] = useState<'idle' | 'success' | 'error'>('idle');
   const [timePresetMenuPos, setTimePresetMenuPos] = useState<{ x: number, y: number } | null>(null);
+  const [timePresetTargetRange, setTimePresetTargetRange] = useState<1 | 2>(1);
 
   const parsedIntervalMinutes = parseStrictIntString(intervalMinutesInput);
   let intervalValidationError = '';
-  if (!intervalMinutesInput.trim()) {
-    intervalValidationError = 'Interval data wajib diisi (angka integer minimal 1 menit).';
-  } else if (parsedIntervalMinutes === null) {
-    intervalValidationError = 'Interval tidak valid: hanya angka bulat (integer) positif yang diperbolehkan.';
-  } else if (parsedIntervalMinutes < 1 || parsedIntervalMinutes > 43200) {
-    intervalValidationError = 'Interval harus antara 1 sampai 43200 menit.';
+  if (useIntervalFilter) {
+    if (!intervalMinutesInput.trim()) {
+      intervalValidationError = 'Interval data wajib diisi (angka integer minimal 1 menit).';
+    } else if (parsedIntervalMinutes === null) {
+      intervalValidationError = 'Interval tidak valid: hanya angka bulat (integer) positif yang diperbolehkan.';
+    } else if (parsedIntervalMinutes < 1 || parsedIntervalMinutes > 43200) {
+      intervalValidationError = 'Interval harus antara 1 sampai 43200 menit.';
+    }
   }
 
   const parsedTargetMinute = parseStrictIntString(targetMinuteInput);
   let targetMinuteValidationError = '';
-  if (!targetMinuteInput.trim()) {
-    targetMinuteValidationError = 'Menit target wajib diisi (angka integer 0–59).';
-  } else if (parsedTargetMinute === null) {
-    targetMinuteValidationError = 'Menit target tidak valid: hanya angka bulat (integer) 0–59 yang diperbolehkan.';
-  } else if (parsedTargetMinute < 0 || parsedTargetMinute > 59) {
-    targetMinuteValidationError = 'Menit target harus berupa integer antara 0 sampai 59.';
+  if (useIntervalFilter) {
+    if (!targetMinuteInput.trim()) {
+      targetMinuteValidationError = 'Menit target wajib diisi (angka integer 0–59).';
+    } else if (parsedTargetMinute === null) {
+      targetMinuteValidationError = 'Menit target tidak valid: hanya angka bulat (integer) 0–59 yang diperbolehkan.';
+    } else if (parsedTargetMinute < 0 || parsedTargetMinute > 59) {
+      targetMinuteValidationError = 'Menit target harus berupa integer antara 0 sampai 59.';
+    }
   }
 
-  const effectiveIntervalMinutes = !intervalValidationError && parsedIntervalMinutes !== null ? parsedIntervalMinutes : 60;
-  const effectiveTargetMinute = !targetMinuteValidationError && parsedTargetMinute !== null ? parsedTargetMinute : 0;
+  const effectiveIntervalMinutes = useIntervalFilter && !intervalValidationError && parsedIntervalMinutes !== null ? parsedIntervalMinutes : 60;
+  const effectiveTargetMinute = useIntervalFilter && !targetMinuteValidationError && parsedTargetMinute !== null ? parsedTargetMinute : 0;
 
   const isAllWaterColumnsSelected =
     availableWaterColumns.length > 0 &&
@@ -207,23 +217,30 @@ export default function ConnectView({
     ? 'Pilih minimal 1 kolom data tinggi muka untuk difetching.'
     : '';
 
-  // Perhitungan syntax query MySQL dinamis cepat (range scan index recID + filter interval + kolom terpilih)
+  // Perhitungan syntax query MySQL dinamis cepat (range scan index recID + filter interval opsional + kolom terpilih)
   const currentStCode = extractStationCode(stationQuery);
   const currentStartDigits = to14Digits(startDate, false);
   const currentEndDigits = to14Digits(endDate, true);
   const currentStartRecId = `${currentStCode}${currentStartDigits}`;
   const currentEndRecId = `${currentStCode}${currentEndDigits}`;
+  const currentStartDigits2 = to14Digits(startDate2, false);
+  const currentEndDigits2 = to14Digits(endDate2, true);
+  const currentStartRecId2 = `${currentStCode}${currentStartDigits2}`;
+  const currentEndRecId2 = `${currentStCode}${currentEndDigits2}`;
+
   let intervalSqlClause = '';
-  if (effectiveIntervalMinutes === 60) {
-    intervalSqlClause = ` AND MINUTE(TimeStamp) = ${effectiveTargetMinute}`;
-  } else if (effectiveIntervalMinutes > 1 && 60 % effectiveIntervalMinutes === 0) {
-    intervalSqlClause = ` AND MOD(MINUTE(TimeStamp) - ${effectiveTargetMinute} + 60, ${effectiveIntervalMinutes}) = 0`;
-  } else if (effectiveIntervalMinutes > 1) {
-    const startMatch = startDate.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{2})/);
-    const anchorPreview = startMatch
-      ? `${startMatch[1]} ${startMatch[2]}:${String(effectiveTargetMinute).padStart(2, '0')}:00`
-      : `2000-01-01 00:${String(effectiveTargetMinute).padStart(2, '0')}:00`;
-    intervalSqlClause = ` AND MOD(TIMESTAMPDIFF(MINUTE, '${anchorPreview}', DATE_FORMAT(TimeStamp, '%Y-%m-%d %H:%i:00')), ${effectiveIntervalMinutes}) = 0`;
+  if (useIntervalFilter) {
+    if (effectiveIntervalMinutes === 60) {
+      intervalSqlClause = ` AND MINUTE(TimeStamp) = ${effectiveTargetMinute}`;
+    } else if (effectiveIntervalMinutes > 1 && 60 % effectiveIntervalMinutes === 0) {
+      intervalSqlClause = ` AND MOD(MINUTE(TimeStamp) - ${effectiveTargetMinute} + 60, ${effectiveIntervalMinutes}) = 0`;
+    } else if (effectiveIntervalMinutes > 1) {
+      const startMatch = startDate.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{2})/);
+      const anchorPreview = startMatch
+        ? `${startMatch[1]} ${startMatch[2]}:${String(effectiveTargetMinute).padStart(2, '0')}:00`
+        : `2000-01-01 00:${String(effectiveTargetMinute).padStart(2, '0')}:00`;
+      intervalSqlClause = ` AND MOD(TIMESTAMPDIFF(MINUTE, '${anchorPreview}', DATE_FORMAT(TimeStamp, '%Y-%m-%d %H:%i:00')), ${effectiveIntervalMinutes}) = 0`;
+    }
   }
   const selectPreviewCols = isAllWaterColumnsSelected || selectedDataColumns.length === 0
     ? '*'
@@ -234,7 +251,10 @@ export default function ConnectView({
   const outlierSqlClause = excludeGeneralOutlier && activeOutlierPreviewCols.length > 0
     ? ` AND (${activeOutlierPreviewCols.map(c => `(${c} IS NOT NULL AND ${c} BETWEEN -200 AND 900)`).join(' OR ')})`
     : '';
-  const dynamicValidDataQuery = `select ${selectPreviewCols} FROM ${selectedTable} WHERE recID BETWEEN '${currentStartRecId}' AND '${currentEndRecId}'${intervalSqlClause}${outlierSqlClause} ORDER BY recID ASC`;
+  const recIdWherePreview = useSecondRange
+    ? `((recID BETWEEN '${currentStartRecId}' AND '${currentEndRecId}') OR (recID BETWEEN '${currentStartRecId2}' AND '${currentEndRecId2}'))`
+    : `recID BETWEEN '${currentStartRecId}' AND '${currentEndRecId}'`;
+  const dynamicValidDataQuery = `select ${selectPreviewCols} FROM ${selectedTable} WHERE ${recIdWherePreview}${intervalSqlClause}${outlierSqlClause} ORDER BY recID ASC`;
   const currentValidDataQuery = isCustomQuery && customQueryText.trim() ? customQueryText.trim() : dynamicValidDataQuery;
 
   // Table Repair & Maintenance States
@@ -326,7 +346,7 @@ export default function ConnectView({
       return () => window.removeEventListener('click', handleClickOutside);
   }, []);
 
-  const handleTimeContextMenu = (e: React.MouseEvent) => {
+  const handleTimeContextMenu = (e: React.MouseEvent, targetRange: 1 | 2 = 1) => {
       e.preventDefault();
       
       const menuWidth = 192; // 48 * 4 (w-48)
@@ -343,11 +363,16 @@ export default function ConnectView({
           y = window.innerHeight - menuHeight - 10;
       }
       
+      setTimePresetTargetRange(targetRange);
       setTimePresetMenuPos({ x, y });
   };
 
-  const applyTimePreset = (preset: string) => {
-      setActivePreset(preset);
+  const applyTimePreset = (preset: string, targetRange: 1 | 2 = timePresetTargetRange) => {
+      if (targetRange === 2) {
+          setActivePreset2(preset);
+      } else {
+          setActivePreset(preset);
+      }
       setIsCustomQuery(false);
       const now = new Date();
       let start: Date | null = null;
@@ -425,8 +450,13 @@ export default function ConnectView({
           }
           
           if (start && end) {
-              setStartDate(format(start, "yyyy-MM-dd'T'HH:mm"));
-              setEndDate(format(end, "yyyy-MM-dd'T'HH:mm"));
+              if (targetRange === 2) {
+                  setStartDate2(format(start, "yyyy-MM-dd'T'HH:mm"));
+                  setEndDate2(format(end, "yyyy-MM-dd'T'HH:mm"));
+              } else {
+                  setStartDate(format(start, "yyyy-MM-dd'T'HH:mm"));
+                  setEndDate(format(end, "yyyy-MM-dd'T'HH:mm"));
+              }
           }
       } catch (err) {
           console.warn("Invalid preset selection");
@@ -545,9 +575,23 @@ export default function ConnectView({
       : undefined;
     const executedSqlQuery = queryOverride || currentValidDataQuery;
 
-    if (!queryOverride && (intervalValidationError || (parsedIntervalMinutes !== 1 && targetMinuteValidationError) || columnsValidationError)) {
-      setError(intervalValidationError || targetMinuteValidationError || columnsValidationError);
-      return;
+    if (!queryOverride) {
+      if (useIntervalFilter && (intervalValidationError || (parsedIntervalMinutes !== 1 && targetMinuteValidationError))) {
+        setError(intervalValidationError || targetMinuteValidationError);
+        return;
+      }
+      if (columnsValidationError) {
+        setError(columnsValidationError);
+        return;
+      }
+      if (startDate && endDate && new Date(startDate).getTime() > new Date(endDate).getTime()) {
+        setError('Rentang 1: Tanggal mulai harus sebelum atau sama dengan tanggal akhir.');
+        return;
+      }
+      if (useSecondRange && startDate2 && endDate2 && new Date(startDate2).getTime() > new Date(endDate2).getTime()) {
+        setError('Rentang 2: Tanggal mulai harus sebelum atau sama dengan tanggal akhir.');
+        return;
+      }
     }
 
     setIsLoading(true);
@@ -567,6 +611,8 @@ export default function ConnectView({
 
     let formattedStart = undefined;
     let formattedEnd = undefined;
+    let formattedStart2 = undefined;
+    let formattedEnd2 = undefined;
 
     if (startDate) {
         formattedStart = format(new Date(startDate), 'yyyy-MM-dd HH:mm:ss');
@@ -574,6 +620,10 @@ export default function ConnectView({
     if (endDate) {
         const endD = new Date(endDate);
         formattedEnd = format(endD, 'yyyy-MM-dd HH:mm:ss');
+    }
+    if (useSecondRange) {
+        if (startDate2) formattedStart2 = format(new Date(startDate2), 'yyyy-MM-dd HH:mm:ss');
+        if (endDate2) formattedEnd2 = format(new Date(endDate2), 'yyyy-MM-dd HH:mm:ss');
     }
 
     try {
@@ -598,10 +648,18 @@ export default function ConnectView({
             station: stationQuery,
             startDate: formattedStart,
             endDate: formattedEnd,
+            ...(useSecondRange ? {
+              useSecondRange: true,
+              startDate2: formattedStart2,
+              endDate2: formattedEnd2,
+            } : {}),
+            useIntervalFilter,
             excludeGeneralOutlier,
             ...(queryOverride ? { queryOverride } : {
-              intervalMinutes: parsedIntervalMinutes ?? 60,
-              targetMinute: parsedIntervalMinutes === 1 ? 0 : (parsedTargetMinute ?? 0),
+              ...(useIntervalFilter ? {
+                intervalMinutes: parsedIntervalMinutes ?? 60,
+                targetMinute: parsedIntervalMinutes === 1 ? 0 : (parsedTargetMinute ?? 0),
+              } : {}),
               ...(!isAllWaterColumnsSelected ? { selectedColumns: selectedDataColumns } : {})
             })
         })
@@ -1232,73 +1290,45 @@ export default function ConnectView({
               )}
             </div>
 
-            {/* Fast Presets for Download Time Range */}
+            {/* Fast Presets for Download Time Range 1 */}
             <div className="md:col-span-2">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 mb-2">
                 <label className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
                   <Calendar size={14} className="text-sky-600" />
-                  <span>Rentang Waktu Unduh Data (Dinamis)</span>
+                  <span>{useSecondRange ? 'Rentang Waktu Unduh Data 1 (Dinamis)' : 'Rentang Waktu Unduh Data (Dinamis)'}</span>
                 </label>
                 <span className="text-[11px] text-slate-500 font-medium">
                   Pilih preset cepat atau atur tanggal secara mandiri di bawah
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-1.5 p-2 bg-slate-100/90 rounded-xl border border-slate-200">
-                <button
-                  type="button"
-                  onClick={() => applyTimePreset('24h')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${activePreset === '24h' ? 'bg-sky-600 text-white shadow-xs' : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200/60'}`}
-                >
-                  24 Jam Terakhir
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyTimePreset('7d')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${activePreset === '7d' ? 'bg-sky-600 text-white shadow-xs' : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200/60'}`}
-                >
-                  7 Hari
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyTimePreset('30d')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${activePreset === '30d' ? 'bg-sky-600 text-white shadow-xs' : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200/60'}`}
-                >
-                  30 Hari
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyTimePreset('this_month')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${activePreset === 'this_month' ? 'bg-sky-600 text-white shadow-xs' : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200/60'}`}
-                >
-                  Bulan Ini
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyTimePreset('year_2025')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${activePreset === 'year_2025' ? 'bg-sky-600 text-white shadow-xs' : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200/60'}`}
-                  title="Template 2025: 2025-01-01 s.d. 2026-01-01"
-                >
-                  Tahun 2025 (Penuh)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyTimePreset('year_2024')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${activePreset === 'year_2024' ? 'bg-sky-600 text-white shadow-xs' : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200/60'}`}
-                >
-                  Tahun 2024
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyTimePreset('this_year')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${activePreset === 'this_year' ? 'bg-sky-600 text-white shadow-xs' : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200/60'}`}
-                >
-                  Tahun Ini
-                </button>
+                {[
+                  { key: '24h', label: '24 Jam Terakhir' },
+                  { key: '7d', label: '7 Hari' },
+                  { key: '30d', label: '30 Hari' },
+                  { key: 'this_month', label: 'Bulan Ini' },
+                  { key: 'year_2025', label: 'Tahun 2025 (Penuh)', title: 'Template 2025: 2025-01-01 s.d. 2026-01-01' },
+                  { key: 'year_2024', label: 'Tahun 2024' },
+                  { key: 'this_year', label: 'Tahun Ini' }
+                ].map(item => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => applyTimePreset(item.key, 1)}
+                    title={item.title}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${activePreset === item.key ? 'bg-sky-600 text-white shadow-xs' : 'bg-white hover:bg-slate-200 text-slate-700 border border-slate-200/60'}`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
               </div>
             </div>
 
-            <div className="md:col-span-1" onContextMenu={handleTimeContextMenu}>
-              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Mulai Tanggal <span className="text-slate-400 font-normal lowercase tracking-normal">(Otomatis/Bebas Diatur)</span></label>
+            <div className="md:col-span-1" onContextMenu={e => handleTimeContextMenu(e, 1)}>
+              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">
+                {useSecondRange ? 'Mulai Tanggal (Rentang 1)' : 'Mulai Tanggal'}{' '}
+                <span className="text-slate-400 font-normal lowercase tracking-normal">(Otomatis/Bebas Diatur)</span>
+              </label>
               <div className="relative">
                 <Calendar className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={16} />
                 <input 
@@ -1314,8 +1344,11 @@ export default function ConnectView({
               </div>
             </div>
 
-            <div className="md:col-span-1" onContextMenu={handleTimeContextMenu}>
-              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Sampai Tanggal <span className="text-slate-400 font-normal lowercase tracking-normal">(Otomatis/Bebas Diatur)</span></label>
+            <div className="md:col-span-1" onContextMenu={e => handleTimeContextMenu(e, 1)}>
+              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">
+                {useSecondRange ? 'Sampai Tanggal (Rentang 1)' : 'Sampai Tanggal'}{' '}
+                <span className="text-slate-400 font-normal lowercase tracking-normal">(Otomatis/Bebas Diatur)</span>
+              </label>
               <div className="relative">
                 <Calendar className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={16} />
                 <input 
@@ -1331,21 +1364,151 @@ export default function ConnectView({
               </div>
             </div>
 
-            {/* Interval Data & Custom Target Minute Selector */}
+            {/* Dual Range Toggle & Second Date Range */}
+            <div className="md:col-span-2 p-4 bg-slate-50/90 rounded-xl border border-slate-200 space-y-3">
+              <label className="flex items-start gap-3 cursor-pointer select-none group">
+                <input
+                  type="checkbox"
+                  checked={useSecondRange}
+                  onChange={e => {
+                    setUseSecondRange(e.target.checked);
+                    setIsCustomQuery(false);
+                    setError('');
+                  }}
+                  className="mt-0.5 w-4 h-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500 cursor-pointer shrink-0"
+                />
+                <div className="flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-bold text-slate-800 uppercase tracking-wider group-hover:text-sky-700 transition-colors">
+                      Fetching 2 Rentang Data Sekaligus
+                    </span>
+                    <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                      useSecondRange
+                        ? 'bg-sky-100 text-sky-700 border border-sky-200'
+                        : 'bg-slate-200/80 text-slate-600'
+                    }`}>
+                      {useSecondRange ? '2 Rentang Aktif' : 'Nonaktif (1 Rentang)'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-600">
+                    Centang opsi ini untuk menarik 2 rentang waktu berbeda secara bersamaan dari stasiun yang sama pada tabel terpilih.
+                  </p>
+                </div>
+              </label>
+
+              {useSecondRange && (
+                <div className="pt-3 border-t border-slate-200/90 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-sky-800 uppercase tracking-wider flex items-center gap-1.5">
+                      <Calendar size={14} className="text-sky-600" />
+                      Rentang Waktu Unduh Data 2
+                    </span>
+                    <span className="text-[11px] text-slate-500">Klik kanan input tanggal untuk preset cepat Rentang 2</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 p-2 bg-white rounded-xl border border-slate-200">
+                    {[
+                      { key: '24h', label: '24 Jam Terakhir' },
+                      { key: '7d', label: '7 Hari' },
+                      { key: '30d', label: '30 Hari' },
+                      { key: 'this_month', label: 'Bulan Ini' },
+                      { key: 'year_2025', label: 'Tahun 2025 (Penuh)' },
+                      { key: 'year_2024', label: 'Tahun 2024' },
+                      { key: 'this_year', label: 'Tahun Ini' }
+                    ].map(item => (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => applyTimePreset(item.key, 2)}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all ${activePreset2 === item.key ? 'bg-sky-600 text-white shadow-xs' : 'bg-slate-50 hover:bg-slate-200 text-slate-700 border border-slate-200/70'}`}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div onContextMenu={e => handleTimeContextMenu(e, 2)}>
+                      <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1.5">
+                        Mulai Tanggal (Rentang 2)
+                      </label>
+                      <div className="relative">
+                        <Calendar className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={16} />
+                        <input
+                          type="datetime-local"
+                          value={startDate2}
+                          onChange={e => {
+                            setStartDate2(e.target.value);
+                            setActivePreset2('custom');
+                            setIsCustomQuery(false);
+                          }}
+                          className="w-full bg-white border border-slate-200 rounded-lg pl-10 pr-4 py-2.5 text-sm text-slate-700 outline-none focus:ring-2 focus:ring-sky-500"
+                        />
+                      </div>
+                    </div>
+                    <div onContextMenu={e => handleTimeContextMenu(e, 2)}>
+                      <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1.5">
+                        Sampai Tanggal (Rentang 2)
+                      </label>
+                      <div className="relative">
+                        <Calendar className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={16} />
+                        <input
+                          type="datetime-local"
+                          value={endDate2}
+                          onChange={e => {
+                            setEndDate2(e.target.value);
+                            setActivePreset2('custom');
+                            setIsCustomQuery(false);
+                          }}
+                          className="w-full bg-white border border-slate-200 rounded-lg pl-10 pr-4 py-2.5 text-sm text-slate-700 outline-none focus:ring-2 focus:ring-sky-500"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Interval Data & Custom Target Minute Selector with Toggle Checklist */}
             <div className="md:col-span-2 p-4 bg-slate-50/90 rounded-xl border border-slate-200 space-y-3.5">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
-                <label className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
-                  <Clock size={14} className="text-sky-600" />
-                  <span>Interval Fetching Data & Menit Target</span>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <label className="flex items-center gap-2.5 cursor-pointer select-none group">
+                  <input
+                    type="checkbox"
+                    checked={useIntervalFilter}
+                    onChange={e => {
+                      setUseIntervalFilter(e.target.checked);
+                      setIsCustomQuery(false);
+                      setError('');
+                    }}
+                    className="w-4 h-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500 cursor-pointer shrink-0"
+                  />
+                  <span className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5 group-hover:text-sky-700 transition-colors">
+                    <Clock size={14} className="text-sky-600" />
+                    <span>Filter Interval Fetching Data & Menit Target</span>
+                  </span>
+                  <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                    useIntervalFilter
+                      ? 'bg-sky-100 text-sky-700 border border-sky-200'
+                      : 'bg-emerald-100 text-emerald-700 border border-emerald-200'
+                  }`}>
+                    {useIntervalFilter ? `Aktif (${effectiveIntervalMinutes} mnt)` : 'Nonaktif (Apa Adanya Sesuai Tabel)'}
+                  </span>
                 </label>
                 <span className="text-[11px] font-medium text-slate-500">
-                  {effectiveIntervalMinutes === 1
+                  {!useIntervalFilter
+                    ? 'Seluruh titik waktu yang tersedia di tabel diambil apa adanya'
+                    : effectiveIntervalMinutes === 1
                     ? 'Mengambil setiap 1 menit (:00 s.d. :59)'
                     : `Setiap ${effectiveIntervalMinutes} menit pada menit ke-${effectiveTargetMinute} (contoh: ${buildFetchSchedulePreview(effectiveIntervalMinutes, effectiveTargetMinute, startDate)})`}
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {!useIntervalFilter && (
+                <div className="px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] leading-relaxed">
+                  <strong>Mode Interval Apa Adanya:</strong> Filter interval waktu tidak aktif. Data pada rentang yang dipilih akan di-fetching seluruhnya sesuai interval dan ketersediaan baris yang tersimpan pada tabel <code className="font-mono font-bold">{selectedTable}</code>.
+                </div>
+              )}
+
+              <div className={`grid grid-cols-1 md:grid-cols-2 gap-4 transition-opacity ${useIntervalFilter ? '' : 'opacity-45 pointer-events-none select-none'}`}>
                 {/* Left: Interval in Minutes */}
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
@@ -1364,6 +1527,7 @@ export default function ConnectView({
                       <button
                         key={opt.value}
                         type="button"
+                        disabled={!useIntervalFilter}
                         onClick={() => {
                           setIntervalPreset(opt.value);
                           setIntervalMinutesInput(opt.value);
@@ -1381,6 +1545,7 @@ export default function ConnectView({
                     ))}
                     <button
                       type="button"
+                      disabled={!useIntervalFilter}
                       onClick={() => {
                         setIntervalPreset('custom');
                         setIsCustomQuery(false);
@@ -1401,6 +1566,7 @@ export default function ConnectView({
                       ref={customIntervalInputRef}
                       type="text"
                       inputMode="numeric"
+                      disabled={!useIntervalFilter}
                       value={intervalMinutesInput}
                       onChange={e => {
                         const nextVal = e.target.value;
@@ -1446,7 +1612,7 @@ export default function ConnectView({
                       <button
                         key={minOpt.value}
                         type="button"
-                        disabled={effectiveIntervalMinutes === 1}
+                        disabled={!useIntervalFilter || effectiveIntervalMinutes === 1}
                         onClick={() => {
                           setTargetMinuteInput(minOpt.value);
                           setIsCustomQuery(false);
@@ -1470,7 +1636,7 @@ export default function ConnectView({
                     <input
                       type="text"
                       inputMode="numeric"
-                      disabled={effectiveIntervalMinutes === 1}
+                      disabled={!useIntervalFilter || effectiveIntervalMinutes === 1}
                       value={targetMinuteInput}
                       onChange={e => {
                         setTargetMinuteInput(e.target.value);
@@ -1635,10 +1801,12 @@ export default function ConnectView({
                       Syntax MySQL Dinamis (B-Tree Primary Key recID):
                     </span>
                     <span className="text-[10px] bg-sky-950 text-sky-300 border border-sky-800 px-2 py-0.5 rounded font-mono font-normal">
-                      Stasiun {currentStCode} &bull; {selectedTable}
+                      Stasiun {currentStCode} &bull; {selectedTable}{useSecondRange ? ' • 2 Rentang' : ''}
                     </span>
-                    <span className="text-[10px] bg-slate-800 text-amber-300 border border-slate-700 px-2 py-0.5 rounded font-mono font-normal">
-                      Interval {effectiveIntervalMinutes} mnt{effectiveIntervalMinutes > 1 ? ` • Menit :${String(effectiveTargetMinute).padStart(2, '0')}` : ''}
+                    <span className={`text-[10px] border px-2 py-0.5 rounded font-mono font-normal ${useIntervalFilter ? 'bg-slate-800 text-amber-300 border-slate-700' : 'bg-emerald-950 text-emerald-300 border-emerald-800'}`}>
+                      {useIntervalFilter
+                        ? `Interval ${effectiveIntervalMinutes} mnt${effectiveIntervalMinutes > 1 ? ` • Menit :${String(effectiveTargetMinute).padStart(2, '0')}` : ''}`
+                        : 'Interval Apa Adanya (Sesuai Tabel)'}
                     </span>
                     <span className="text-[10px] bg-slate-800 text-emerald-300 border border-slate-700 px-2 py-0.5 rounded font-mono font-normal">
                       {isAllWaterColumnsSelected ? 'Semua Data Tinggi Muka' : `${selectedDataColumns.length} Kolom Terpilih`}
@@ -1695,10 +1863,18 @@ export default function ConnectView({
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400 mt-2.5 pt-2 border-t border-slate-800/80">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-slate-400">Rentang Waktu Dinamis:</span>
+                        <span className="text-slate-400">{useSecondRange ? 'Rentang 1:' : 'Rentang Waktu Dinamis:'}</span>
                         <code className="text-emerald-400 bg-slate-950 px-1.5 py-0.5 rounded border border-slate-800 font-mono">recID Awal: {currentStartRecId}</code>
                         <span className="text-slate-500">&rarr;</span>
                         <code className="text-emerald-400 bg-slate-950 px-1.5 py-0.5 rounded border border-slate-800 font-mono">recID Akhir: {currentEndRecId}</code>
+                        {useSecondRange && (
+                          <>
+                            <span className="text-slate-400 ml-1">Rentang 2:</span>
+                            <code className="text-sky-400 bg-slate-950 px-1.5 py-0.5 rounded border border-slate-800 font-mono">recID Awal: {currentStartRecId2}</code>
+                            <span className="text-slate-500">&rarr;</span>
+                            <code className="text-sky-400 bg-slate-950 px-1.5 py-0.5 rounded border border-slate-800 font-mono">recID Akhir: {currentEndRecId2}</code>
+                          </>
+                        )}
                       </div>
                       <button
                         type="button"
@@ -1920,7 +2096,7 @@ export default function ConnectView({
             )}
             <button 
               onClick={handleFetchData}
-              disabled={isLoading || isRepairing || (!isCustomQuery && Boolean(intervalValidationError || (parsedIntervalMinutes !== 1 && targetMinuteValidationError) || columnsValidationError))}
+              disabled={isLoading || isRepairing || (!isCustomQuery && Boolean((useIntervalFilter && (intervalValidationError || (parsedIntervalMinutes !== 1 && targetMinuteValidationError))) || columnsValidationError))}
               className="flex items-center gap-2 px-6 py-3 bg-[#1e293b] hover:bg-black text-white rounded-xl text-sm font-black tracking-widest uppercase transition-colors shadow-md disabled:opacity-70 disabled:cursor-not-allowed"
             >
               <Download size={18} />
@@ -1939,7 +2115,7 @@ export default function ConnectView({
             onClick={e => e.stopPropagation()}
           >
               <div className="px-4 py-2 bg-slate-50 border-b border-slate-100 font-bold text-slate-500 text-xs tracking-widest uppercase flex items-center justify-center">
-                  Pilih Waktu
+                  {useSecondRange ? `Pilih Waktu (R${timePresetTargetRange})` : 'Pilih Waktu'}
               </div>
               <div className="py-1">
                   <button className="w-full text-left px-4 py-1.5 hover:bg-sky-50 text-slate-700 transition" onClick={() => applyTimePreset('24h')}>24 jam terakhir</button>

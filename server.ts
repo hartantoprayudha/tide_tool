@@ -291,8 +291,23 @@ function sanitizeRowForGeneralOutliersInPlace(row: any, waterCols: string[]): bo
 
   // API POST route to fetch data from dynamic connection with auto-repair support
   app.post("/api/db/connect", async (req, res) => {
-    const { table, station, startDate, endDate, queryOverride, intervalMinutes, targetMinute, selectedColumns, excludeGeneralOutlier } = req.body;
+    const {
+      table,
+      station,
+      startDate,
+      endDate,
+      useSecondRange,
+      startDate2,
+      endDate2,
+      useIntervalFilter,
+      queryOverride,
+      intervalMinutes,
+      targetMinute,
+      selectedColumns,
+      excludeGeneralOutlier
+    } = req.body;
     const shouldExcludeGeneralOutliers = excludeGeneralOutlier === true;
+    const shouldFilterInterval = useIntervalFilter !== false;
     const cfg = resolveDbConfig(req.body);
     const configError = validateDbConfig(cfg);
     if (configError) {
@@ -306,32 +321,35 @@ function sanitizeRowForGeneralOutliersInPlace(row: any, waterCols: string[]): bo
 
     const hasCustomOverride = Boolean(queryOverride && typeof queryOverride === 'string' && queryOverride.trim());
     const isMainTimeSeriesTable = safeTable === 'validdata' || safeTable === 'validdata2' || safeTable === 'data_vsat5';
+    const hasSecondRange = useSecondRange === true && !hasCustomOverride && isMainTimeSeriesTable;
 
     let validIntervalMinutes = 60;
     let validTargetMinute = 0;
     let requestedWaterCols: string[] | null = null;
 
     if (!hasCustomOverride && isMainTimeSeriesTable) {
-      if (intervalMinutes !== undefined && intervalMinutes !== null && intervalMinutes !== '') {
-        const parsedInterval = parseStrictInteger(intervalMinutes);
-        if (parsedInterval === null || parsedInterval < 1 || parsedInterval > 43200) {
-          return res.status(400).json({
-            success: false,
-            error: "Interval data harus berupa bilangan bulat (integer) minimal 1 menit dan maksimal 43200 menit."
-          });
+      if (shouldFilterInterval) {
+        if (intervalMinutes !== undefined && intervalMinutes !== null && intervalMinutes !== '') {
+          const parsedInterval = parseStrictInteger(intervalMinutes);
+          if (parsedInterval === null || parsedInterval < 1 || parsedInterval > 43200) {
+            return res.status(400).json({
+              success: false,
+              error: "Interval data harus berupa bilangan bulat (integer) minimal 1 menit dan maksimal 43200 menit."
+            });
+          }
+          validIntervalMinutes = parsedInterval;
         }
-        validIntervalMinutes = parsedInterval;
-      }
 
-      if (targetMinute !== undefined && targetMinute !== null && targetMinute !== '') {
-        const parsedMinute = parseStrictInteger(targetMinute);
-        if (parsedMinute === null || parsedMinute < 0 || parsedMinute > 59) {
-          return res.status(400).json({
-            success: false,
-            error: "Kustomisasi menit ke-berapa harus berupa bilangan bulat (integer) antara 0 sampai 59."
-          });
+        if (targetMinute !== undefined && targetMinute !== null && targetMinute !== '') {
+          const parsedMinute = parseStrictInteger(targetMinute);
+          if (parsedMinute === null || parsedMinute < 0 || parsedMinute > 59) {
+            return res.status(400).json({
+              success: false,
+              error: "Kustomisasi menit ke-berapa harus berupa bilangan bulat (integer) antara 0 sampai 59."
+            });
+          }
+          validTargetMinute = parsedMinute;
         }
-        validTargetMinute = parsedMinute;
       }
 
       if (selectedColumns !== undefined && selectedColumns !== null) {
@@ -387,6 +405,7 @@ function sanitizeRowForGeneralOutliersInPlace(row: any, waterCols: string[]): bo
         return res.json({ success: true, data: rows });
       }
 
+      let recIdWhereClause = '';
       let intervalClause = '';
       if (hasCustomOverride) {
         const trimmedOverride = String(queryOverride).trim();
@@ -402,21 +421,33 @@ function sanitizeRowForGeneralOutliersInPlace(row: any, waterCols: string[]): bo
         const startRecId = `${stCode}${startDigits}`;
         const endRecId = `${stCode}${endDigits}`;
 
-        params.push(startRecId, endRecId);
-
-        if (validIntervalMinutes === 60) {
-          intervalClause = ' AND MINUTE(TimeStamp) = ?';
-          params.push(validTargetMinute);
-        } else if (validIntervalMinutes > 1 && 60 % validIntervalMinutes === 0) {
-          intervalClause = ' AND MOD(MINUTE(TimeStamp) - ? + 60, ?) = 0';
-          params.push(validTargetMinute, validIntervalMinutes);
-        } else if (validIntervalMinutes > 1) {
-          const anchorTs = normalizeAnchorDatetime(startDate, validTargetMinute);
-          intervalClause = " AND MOD(TIMESTAMPDIFF(MINUTE, ?, DATE_FORMAT(TimeStamp, '%Y-%m-%d %H:%i:00')), ?) = 0";
-          params.push(anchorTs, validIntervalMinutes);
+        if (hasSecondRange) {
+          const startDigits2 = formatTo14Digits(startDate2, false);
+          const endDigits2 = formatTo14Digits(endDate2, true);
+          const startRecId2 = `${stCode}${startDigits2}`;
+          const endRecId2 = `${stCode}${endDigits2}`;
+          recIdWhereClause = '((recID BETWEEN ? AND ?) OR (recID BETWEEN ? AND ?))';
+          params.push(startRecId, endRecId, startRecId2, endRecId2);
+        } else {
+          recIdWhereClause = 'recID BETWEEN ? AND ?';
+          params.push(startRecId, endRecId);
         }
 
-        query = `SELECT * FROM \`${safeTable}\` WHERE recID BETWEEN ? AND ?${intervalClause} ORDER BY recID ASC`;
+        if (shouldFilterInterval) {
+          if (validIntervalMinutes === 60) {
+            intervalClause = ' AND MINUTE(TimeStamp) = ?';
+            params.push(validTargetMinute);
+          } else if (validIntervalMinutes > 1 && 60 % validIntervalMinutes === 0) {
+            intervalClause = ' AND MOD(MINUTE(TimeStamp) - ? + 60, ?) = 0';
+            params.push(validTargetMinute, validIntervalMinutes);
+          } else if (validIntervalMinutes > 1) {
+            const anchorTs = normalizeAnchorDatetime(startDate, validTargetMinute);
+            intervalClause = " AND MOD(TIMESTAMPDIFF(MINUTE, ?, DATE_FORMAT(TimeStamp, '%Y-%m-%d %H:%i:00')), ?) = 0";
+            params.push(anchorTs, validIntervalMinutes);
+          }
+        }
+
+        query = `SELECT * FROM \`${safeTable}\` WHERE ${recIdWhereClause}${intervalClause} ORDER BY recID ASC`;
       }
 
       const prepareMainQuery = async () => {
@@ -472,7 +503,7 @@ function sanitizeRowForGeneralOutliersInPlace(row: any, waterCols: string[]): bo
             }
 
             const selectColsSql = resolvedSelectCols.map(c => `\`${c}\``).join(', ');
-            effectiveQuery = `SELECT ${selectColsSql} FROM \`${safeTable}\` WHERE recID BETWEEN ? AND ?${intervalClause} ORDER BY recID ASC`;
+            effectiveQuery = `SELECT ${selectColsSql} FROM \`${safeTable}\` WHERE ${recIdWhereClause}${intervalClause} ORDER BY recID ASC`;
           } else {
             activeWaterCols = descList
               .filter(isWaterLevelColumnMeta)
@@ -498,7 +529,7 @@ function sanitizeRowForGeneralOutliersInPlace(row: any, waterCols: string[]): bo
 
       const streamMainQuery = async (extraMeta?: { autoRepaired?: boolean; repairNotice?: string; repairDetails?: any }) => {
         const { effectiveQuery, effectiveParams, activeWaterCols } = await prepareMainQuery();
-        const shouldDeduplicate = !hasCustomOverride && isMainTimeSeriesTable;
+        const shouldDeduplicate = !hasCustomOverride && isMainTimeSeriesTable && shouldFilterInterval;
 
         await new Promise<void>((resolve, reject) => {
           const rawConn = (connection as any).connection;
