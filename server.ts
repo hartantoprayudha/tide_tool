@@ -927,34 +927,7 @@ function sanitizeRowForGeneralOutliersInPlace(row: any, waterCols: string[]): bo
     }
   });
 
-  // Helper to ensure water-level / interpolation columns allow NULL so uninterpolated empty rows stay NULL instead of 0
-  async function ensureNullableDataColumns(connection: mysql.Connection, safeTable: 'validdata' | 'validdata2'): Promise<string[]> {
-    const nullableColNames = new Set(['intp', 'interpolation', 'combination', 'sensor1', 'sensor2', 'sensor3', 'prediction']);
-    const [descRows]: any = await connection.query(`DESCRIBE \`${safeTable}\``);
-    const cols = Array.isArray(descRows) ? descRows : [];
-    const alteredCols: string[] = [];
-
-    for (const c of cols) {
-      const exactField = String(c?.Field || '').trim();
-      if (!exactField) continue;
-      const lower = exactField.toLowerCase();
-      if (!nullableColNames.has(lower)) continue;
-      if (String(c?.Key || '').toUpperCase() === 'PRI') continue;
-      if (String(c?.Null || '').toUpperCase() !== 'NO') continue;
-
-      const rawType = String(c?.Type || '').trim();
-      const safeType = /^(float|double|decimal(\(\d+,\d+\))?)$/i.test(rawType)
-        ? rawType
-        : (safeTable === 'validdata' ? 'double' : 'float');
-
-      await connection.query(`ALTER TABLE \`${safeTable}\` MODIFY COLUMN \`${exactField}\` ${safeType} DEFAULT NULL`);
-      alteredCols.push(exactField);
-    }
-
-    return alteredCols;
-  }
-
-  // API POST route to convert NOT NULL data/interpolation columns to DEFAULT NULL on validdata or validdata2
+  // API POST route to convert Intp / Interpolation column from NOT NULL to DEFAULT NULL on validdata or validdata2
   app.post("/api/db/make-interp-nullable", async (req, res) => {
     const { targetTable } = req.body;
     const cfg = resolveDbConfig(req.body);
@@ -978,15 +951,33 @@ function sanitizeRowForGeneralOutliersInPlace(row: any, waterCols: string[]): bo
         dateStrings: true
       });
 
-      const alteredCols = await ensureNullableDataColumns(connection, safeTable);
+      const [descRows]: any = await connection.query(`DESCRIBE \`${safeTable}\``);
+      const cols = Array.isArray(descRows) ? descRows : [];
+      const targetCol = cols.find((c: any) => {
+        const lower = String(c?.Field || '').toLowerCase();
+        return safeTable === 'validdata' ? lower === 'intp' : (lower === 'interpolation' || lower === 'intp');
+      });
+
+      if (!targetCol) {
+        return res.status(404).json({
+          success: false,
+          error: `Kolom ${safeTable === 'validdata' ? 'Intp' : 'Interpolation'} tidak ditemukan pada tabel '${safeTable}'.`
+        });
+      }
+
+      const exactField = String(targetCol.Field);
+      const rawType = String(targetCol.Type || '').trim();
+      const safeType = /^(float|double|decimal(\(\d+,\d+\))?)$/i.test(rawType)
+        ? rawType
+        : (safeTable === 'validdata' ? 'double' : 'float');
+
+      await connection.query(`ALTER TABLE \`${safeTable}\` MODIFY COLUMN \`${exactField}\` ${safeType} DEFAULT NULL`);
 
       res.json({
         success: true,
         table: safeTable,
-        columns: alteredCols,
-        message: alteredCols.length > 0
-          ? `Kolom (${alteredCols.join(', ')}) pada tabel '${safeTable}' berhasil diubah menjadi DEFAULT NULL.`
-          : `Semua kolom data & interpolasi pada tabel '${safeTable}' sudah mengizinkan DEFAULT NULL.`
+        column: exactField,
+        message: `Kolom '${exactField}' pada tabel '${safeTable}' berhasil diubah menjadi DEFAULT NULL.`
       });
     } catch (error: any) {
       console.error(`[DB Make Interp Nullable Error]:`, error);
@@ -1059,13 +1050,6 @@ function sanitizeRowForGeneralOutliersInPlace(row: any, waterCols: string[]): bo
             ) ENGINE=MyISAM DEFAULT CHARSET=latin1;
           `);
         }
-
-        // Ensure existing tables don't coerce NULL (uninterpolated gaps) to 0 due to legacy NOT NULL columns
-        try {
-          await ensureNullableDataColumns(connection, safeTable);
-        } catch (alterErr: any) {
-          console.warn(`[DB Export] Tidak dapat mengubah kolom NOT NULL pada '${safeTable}':`, alterErr?.message || alterErr);
-        }
       }
 
       let executedCount = 0;
@@ -1087,8 +1071,6 @@ function sanitizeRowForGeneralOutliersInPlace(row: any, waterCols: string[]): bo
       let errMsg = error.message;
       if (error.code === 'ETIMEDOUT') {
         errMsg = `Koneksi timeout (ETIMEDOUT). Pastikan database di ${cfg.host}:${cfg.port} dapat diakses dari server.`;
-      } else if (error.code === 'ER_BAD_NULL_ERROR' || error.errno === 1048) {
-        errMsg = `Kolom data pada tabel '${safeTable}' di MySQL masih bertipe NOT NULL sehingga menolak nilai kosong (NULL). Klik tombol 'Ubah ke DEFAULT NULL' atau jalankan ALTER TABLE untuk mengubah kolom menjadi DEFAULT NULL.`;
       }
       res.status(500).json({ success: false, error: errMsg });
     } finally {
