@@ -995,7 +995,7 @@ const fitOnTheFlyPredictionModel = (
     for (let i = 0; i < pLen; i++) {
       const s = activeSamples[i];
       const tH = (s.timeMs - baseTimeRef) / 3600000;
-      const dH = priority.didPrioritize ? (tH - predMidH) : tH;
+      const dH = tH - predMidH;
       sX += dH;
       sY += s.value;
       sXY += dH * s.value;
@@ -1041,7 +1041,7 @@ const fitOnTheFlyPredictionModel = (
       const s = activeSamples[i];
       const tH = (s.timeMs - baseTimeRef) / 3600000;
       t_hours_rough.push(tH);
-      const dH = priority.didPrioritize ? (tH - predMidH) : tH;
+      const dH = tH - predMidH;
       y_raw_detrended.push(s.value - predSlope * dH);
     }
 
@@ -1072,7 +1072,7 @@ const evaluatePredictionAt = (model: OnTheFlyPredictionModel, timeMs: number): n
   const tHour = (timeMs - model.baseTimeRef) / 3600000;
   const slopeDeltaH = model.didPrioritize
     ? (Math.max(model.predStartH, Math.min(model.predEndH, tHour)) - model.predMidH)
-    : tHour;
+    : (tHour - model.predMidH);
   let val = model.roughZ0 + model.predSlope * slopeDeltaH;
   if (model.hasRoughHarm) {
     for (let i = 0; i < model.roughFreqs.length; i++) {
@@ -1863,25 +1863,21 @@ export default function App() {
                 const predEndH = (rawPriority.endMs - baseTimeRef) / 3600000;
                 const predMidH = (predStartH + predEndH) / 2;
 
-                let predSlope = roughSlope;
-                if (rawPriority.didPrioritize) {
-                    roughZ0 = predBaseMean;
-                    if (!predIsInsufficient && rawPriority.samples.length > 0) {
-                        let sX = 0, sY = 0, sXY = 0, sX2 = 0;
-                        const pLen = rawPriority.samples.length;
-                        for (let i = 0; i < pLen; i++) {
-                            const s = rawPriority.samples[i];
-                            const dH = ((s.timeMs - baseTimeRef) / 3600000) - predMidH;
-                            sX += dH;
-                            sY += s.value;
-                            sXY += dH * s.value;
-                            sX2 += dH * dH;
-                        }
-                        const pDenom = pLen * sX2 - sX * sX;
-                        predSlope = pDenom !== 0 ? (pLen * sXY - sX * sY) / pDenom : 0;
-                    } else {
-                        predSlope = 0;
+                let predSlope = 0;
+                roughZ0 = predBaseMean;
+                if (!predIsInsufficient && rawPriority.samples.length > 1) {
+                    let sX = 0, sY = 0, sXY = 0, sX2 = 0;
+                    const pLen = rawPriority.samples.length;
+                    for (let i = 0; i < pLen; i++) {
+                        const s = rawPriority.samples[i];
+                        const dH = ((s.timeMs - baseTimeRef) / 3600000) - predMidH;
+                        sX += dH;
+                        sY += s.value;
+                        sXY += dH * s.value;
+                        sX2 += dH * dH;
                     }
+                    const pDenom = pLen * sX2 - sX * sX;
+                    predSlope = pDenom !== 0 ? (pLen * sXY - sX * sY) / pDenom : 0;
                 }
 
                 const rayleighCriterionFreqRough = 1.0 / Math.max(1, predDurationHours);
@@ -1914,7 +1910,7 @@ export default function App() {
                         const s = activeSamplesForFit[i];
                         const tH = (s.timeMs - baseTimeRef) / 3600000;
                         t_hours_rough.push(tH);
-                        const dH = rawPriority.didPrioritize ? (tH - predMidH) : tH;
+                        const dH = tH - predMidH;
                         y_raw_detrended.push(s.value - predSlope * dH);
                     }
 
@@ -1946,7 +1942,7 @@ export default function App() {
                     const tHour = (r.timestamp.getTime() - baseTimeRef) / 3600000;
                     const slopeDeltaH = rawPriority.didPrioritize
                         ? (Math.max(predStartH, Math.min(predEndH, tHour)) - predMidH)
-                        : tHour;
+                        : (tHour - predMidH);
                     let predictedLevel = roughZ0 + predSlope * slopeDeltaH;
                     if (hasRoughHarm) {
                         for (let i = 0; i < roughCompsToFit.length; i++) {
@@ -2246,92 +2242,46 @@ export default function App() {
             return;
         }
 
-        const finalPrioritySamples: PrioritySegmentSample[] = validForFinal.map((r, idx) => ({
+        const activeFinalSamples: PrioritySegmentSample[] = validForFinal.map((r, idx) => ({
             index: idx,
             timeMs: r.timestamp.getTime(),
             value: r[yField]
         }));
-        const finalPriority = selectPriorityContinuousData(finalPrioritySamples);
-        const activeFinalSamples = finalPriority.didPrioritize ? finalPriority.samples : finalPrioritySamples;
+        const activeSpanHours = activeFinalSamples.length > 1
+            ? (activeFinalSamples[activeFinalSamples.length - 1].timeMs - activeFinalSamples[0].timeMs) / 3600000
+            : 0;
 
         const baseTime = baseTimeRef; // use the same Jan 1st ref
         const t_hours = activeFinalSamples.map(s => (s.timeMs - baseTime) / 3600000);
         const y_vals = activeFinalSamples.map(s => s.value);
 
-        if (finalPriority.didPrioritize && constituentSet === 'AUTO') {
-            const segRayleigh = 1.0 / Math.max(1, finalPriority.durationHours);
-            const filteredComps: string[] = [];
-            for (let i = 0; i < compsToFit.length; i++) {
-                const c = compsToFit[i];
-                let canAdd = true;
-                for (let j = 0; j < filteredComps.length; j++) {
-                    if (Math.abs(HARMONIC_FREQS[c].f - HARMONIC_FREQS[filteredComps[j]].f) < segRayleigh) {
-                        canAdd = false;
-                        break;
-                    }
-                }
-                if (canAdd) filteredComps.push(c);
-            }
-            if (filteredComps.length > 0) compsToFit = filteredComps;
+        const isFinalInsufficient = _isInsufficient || activeSpanHours < 14 * 24;
+
+        let meanY = meanRaw;
+        if (y_vals.length > 0) {
+            let sumY = 0;
+            for (let i = 0; i < y_vals.length; i++) sumY += y_vals[i];
+            meanY = sumY / y_vals.length;
         }
 
-        const isFinalInsufficient = finalPriority.didPrioritize
-            ? finalPriority.durationHours < 14 * 24
-            : _isInsufficient;
-
-        let fittedZ0 = finalPriority.didPrioritize ? finalPriority.mean : meanRaw;
+        let fittedZ0 = meanY;
         let results: ConstituentResult[] = [];
-        
-        let unifiedSlope = 0;
-        let unifiedIntercept = fittedZ0;
-        let finalMeanX = 0;
         
         if (!isFinalInsufficient && t_hours.length > 1) {
             const n = t_hours.length;
-            let sumX = 0, sumY = 0;
-            for (let i = 0; i < n; i++) {
-                sumX += t_hours[i];
-                sumY += y_vals[i];
-            }
-            const meanX = sumX / n;
-            finalMeanX = meanX;
-            const meanY = sumY / n;
-
-            let sumDX2 = 0, sumDXY = 0, sumXY = 0, sumX2 = 0;
-            for (let i = 0; i < n; i++) {
-                const dx = t_hours[i] - meanX;
-                const dy = y_vals[i] - meanY;
-                sumDX2 += dx * dx;
-                sumDXY += dx * dy;
-                sumXY += t_hours[i] * y_vals[i];
-                sumX2 += t_hours[i] * t_hours[i];
-            }
-            if (finalPriority.didPrioritize) {
-                unifiedSlope = sumDX2 !== 0 ? sumDXY / sumDX2 : 0;
-                unifiedIntercept = meanY;
-            } else {
-                const denom = n * sumX2 - sumX * sumX;
-                unifiedSlope = denom !== 0 ? (n * sumXY - sumX * sumY) / denom : 0;
-                unifiedIntercept = (sumY - unifiedSlope * sumX) / n;
-            }
-            
-            // Detrend the data
-            const y_detrended = y_vals.map((y, i) => y - (unifiedSlope * (finalPriority.didPrioritize ? (t_hours[i] - meanX) : t_hours[i])));
-
             let solution: number[] = [];
-            fittedZ0 = finalPriority.didPrioritize ? meanY : meanRaw;
 
             if (method === 'fft') {
-                fittedZ0 = unifiedIntercept;
+                fittedZ0 = meanY;
                 let snrPassedCount = 0;
                 
-                const fftRawResults = compsToFit.map((c, i) => {
+                const fftRawResults = compsToFit.map((c) => {
                     let sumCos = 0;
                     let sumSin = 0;
                     const f = HARMONIC_FREQS[c].f;
                     for (let j = 0; j < n; j++) {
                         const arg = 2 * Math.PI * f * t_hours[j];
-                        const zeroMeanY = y_detrended[j] - unifiedIntercept;
+                        const zeroMeanY = y_vals[j] - fittedZ0;
                         sumCos += zeroMeanY * Math.cos(arg);
                         sumSin += zeroMeanY * Math.sin(arg);
                     }
@@ -2356,7 +2306,7 @@ export default function App() {
                         const phaseArg = 2 * Math.PI * fftRawResults[j].f * t_hours[i];
                         fitVal += fftRawResults[j].a * Math.cos(phaseArg) + fftRawResults[j].b * Math.sin(phaseArg);
                     }
-                    sumResSq += Math.pow(y_detrended[i] - fitVal, 2);
+                    sumResSq += Math.pow(y_vals[i] - fitVal, 2);
                 }
                 residualVariance = sumResSq / Math.max(1, n - fftRawResults.length * 2 - 1);
                 
@@ -2384,8 +2334,8 @@ export default function App() {
                     snrPassed: snrPassedCount
                 }));
             } else {
-                solution = solveLeastSquares(t_hours, y_detrended, compsToFit);
-                fittedZ0 = Number.isFinite(solution[0]) ? solution[0] : (finalPriority.didPrioritize ? meanY : meanRaw);
+                solution = solveLeastSquares(t_hours, y_vals, compsToFit);
+                fittedZ0 = Number.isFinite(solution[0]) ? solution[0] : meanY;
                 
                 // Calculate residuals for ANOVA/SNR
                 let residualVariance = 0;
@@ -2398,7 +2348,7 @@ export default function App() {
                         const phaseArg = 2 * Math.PI * HARMONIC_FREQS[compsToFit[j]].f * t_hours[i];
                         fitVal += a * Math.cos(phaseArg) + b * Math.sin(phaseArg);
                     }
-                    sumResSq += Math.pow(y_detrended[i] - fitVal, 2);
+                    sumResSq += Math.pow(y_vals[i] - fitVal, 2);
                 }
                 residualVariance = sumResSq / Math.max(1, t_hours.length - compsToFit.length * 2 - 1);
                 
@@ -2446,7 +2396,7 @@ export default function App() {
         setHarmonicResults(results);
 
         // Chart Datum Calculations (Metode Standar GeoTide / Admiralty)
-        if (!_isInsufficient) {
+        if (!isFinalInsufficient && results.length > 0) {
             const am2 = results.find(r => r.comp === 'M2')?.amp || 0;
             const as2 = results.find(r => r.comp === 'S2')?.amp || 0;
             const ak1 = results.find(r => r.comp === 'K1')?.amp || 0;
@@ -2901,7 +2851,7 @@ export default function App() {
 
             setLinearTrend({ ...regTrend, lsqTrend, stlTrend: stlTrendData, robustStlTrend: robustStlTrendData, ssaTrend: ssaTrendData, polyTrend: polyTrendData });
             
-            // Calculate RMSE, MAE, ME against the fitted harmonic dataset using consistent trend centering and nodal corrections
+            // Calculate RMSE, MAE, ME against the full fitted harmonic dataset using pure harmonic prediction (GeoTide/UTide standard)
             let sumSqE = 0, sumAbsE = 0, sumE = 0, countE = 0;
             const rmseFreqs = results.map(res => 2 * Math.PI * res.freq);
             const rmseAmps = results.map(res => {
@@ -2921,9 +2871,6 @@ export default function App() {
                 if (!Number.isFinite(s.value)) continue;
                 const rtRef = (s.timeMs - baseTimeRef) / 3600000;
                 let p = fittedZ0;
-                if (!isFinalInsufficient) {
-                    p += unifiedSlope * (finalPriority.didPrioritize ? (rtRef - finalMeanX) : rtRef);
-                }
                 for (let k = 0; k < rmseFreqs.length; k++) {
                     p += rmseAmps[k] * Math.cos(rmseFreqs[k] * rtRef + rmsePhaseOffsets[k]);
                 }
