@@ -110,6 +110,7 @@ interface TideRecord {
   predictedLevel?: number;
   allSamples?: Record<string, number>;
   outlierSamples?: Record<string, number>;
+  origTimeMs?: number;
   stlTrendVal?: number;
   ssaTrendVal?: number;
   robustStlTrendVal?: number;
@@ -1600,6 +1601,7 @@ export default function App() {
 
           processed.push({
             timestamp: dateObj,
+            origTimeMs: unmodifiedDateMs,
             raw: isNaN(valRaw) ? NaN : Math.round(valRaw * 1000) / 1000,
             combined: NaN, // will be computed after outlier detection
             allSamples,
@@ -1649,7 +1651,14 @@ export default function App() {
             const prevTs = prev.timestamp.getTime();
             if (snappedTs <= prevTs) {
                 if (isNaN(prev.raw) && !isNaN(rec.raw)) {
-                    regularized[regularized.length - 1] = rec;
+                    const mergedAllSamples = { ...(prev.allSamples || {}), ...(rec.allSamples || {}), [currentSensor]: rec.raw };
+                    regularized[regularized.length - 1] = { ...rec, allSamples: mergedAllSamples };
+                } else if (prev.allSamples && rec.allSamples) {
+                    for (const sKey in rec.allSamples) {
+                        if (sKey !== currentSensor && !Number.isFinite(prev.allSamples[sKey]) && Number.isFinite(rec.allSamples[sKey])) {
+                            prev.allSamples[sKey] = rec.allSamples[sKey];
+                        }
+                    }
                 }
                 continue;
             }
@@ -2275,6 +2284,7 @@ export default function App() {
         
         let unifiedSlope = 0;
         let unifiedIntercept = fittedZ0;
+        let finalMeanX = 0;
         
         if (!isFinalInsufficient && t_hours.length > 1) {
             const n = t_hours.length;
@@ -2284,6 +2294,7 @@ export default function App() {
                 sumY += y_vals[i];
             }
             const meanX = sumX / n;
+            finalMeanX = meanX;
             const meanY = sumY / n;
 
             let sumDX2 = 0, sumDXY = 0, sumXY = 0, sumX2 = 0;
@@ -2890,26 +2901,38 @@ export default function App() {
 
             setLinearTrend({ ...regTrend, lsqTrend, stlTrend: stlTrendData, robustStlTrend: robustStlTrendData, ssaTrend: ssaTrendData, polyTrend: polyTrendData });
             
-            // Calculate RMSE, MAE, ME
+            // Calculate RMSE, MAE, ME against the fitted harmonic dataset using consistent trend centering and nodal corrections
             let sumSqE = 0, sumAbsE = 0, sumE = 0, countE = 0;
-            processed.forEach(r => {
-                if (!r.isOutlier && !isNaN(r.filtered)) {
-                    const rtRef = (r.timestamp.getTime() - baseTimeRef) / 3600000;
-                    let p = fittedZ0;
-                    if (!_isInsufficient) {
-                        p += unifiedSlope * rtRef;
-                    }
-                    results.forEach(res => {
-                        const w = 2 * Math.PI * res.freq;
-                        p += res.amp * Math.cos(w * rtRef + (res.v0 - res.phase) * (Math.PI / 180));
-                    });
-                    const e = r.filtered - p;
-                    sumSqE += e * e;
-                    sumAbsE += Math.abs(e);
-                    sumE += e;
-                    countE++;
-                }
+            const rmseFreqs = results.map(res => 2 * Math.PI * res.freq);
+            const rmseAmps = results.map(res => {
+                const nodal = getNodalCorrections(astroRef, res.comp);
+                return res.amp * nodal.f;
             });
+            const rmsePhaseOffsets = results.map(res => {
+                const nodal = getNodalCorrections(astroRef, res.comp);
+                return (res.v0 + nodal.u - res.phase) * (Math.PI / 180);
+            });
+            const evalSamples = activeFinalSamples.length > 0
+                ? activeFinalSamples
+                : validRecords.map((r, idx) => ({ index: idx, timeMs: r.timestamp.getTime(), value: r.filtered }));
+
+            for (let sIdx = 0; sIdx < evalSamples.length; sIdx++) {
+                const s = evalSamples[sIdx];
+                if (!Number.isFinite(s.value)) continue;
+                const rtRef = (s.timeMs - baseTimeRef) / 3600000;
+                let p = fittedZ0;
+                if (!isFinalInsufficient) {
+                    p += unifiedSlope * (finalPriority.didPrioritize ? (rtRef - finalMeanX) : rtRef);
+                }
+                for (let k = 0; k < rmseFreqs.length; k++) {
+                    p += rmseAmps[k] * Math.cos(rmseFreqs[k] * rtRef + rmsePhaseOffsets[k]);
+                }
+                const e = s.value - p;
+                sumSqE += e * e;
+                sumAbsE += Math.abs(e);
+                sumE += e;
+                countE++;
+            }
             const rVal = countE > 0 ? Math.sqrt(sumSqE / countE) : 0;
             const mae = countE > 0 ? sumAbsE / countE : 0;
             const me = countE > 0 ? sumE / countE : 0;
@@ -6645,21 +6668,34 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     showFeedback(`Global T-Offset ${nextVal >= 0 ? '+' : ''}${nextVal} jam diterapkan pada ${targetSensor}.`);
   };
 
+  const resolveOrigBoundsForRange = (rangeStartMs: number, rangeEndMs: number, targetSensor: string): { startMs: number; endMs: number } => {
+    let minOrig = Infinity;
+    let maxOrig = -Infinity;
+    for (let i = 0; i < records.length; i++) {
+      const r = records[i];
+      const tMs = r.timestamp.getTime();
+      if (tMs < rangeStartMs || tMs > rangeEndMs) continue;
+      const oMs = typeof r.origTimeMs === 'number' ? r.origTimeMs : tMs;
+      if (oMs < minOrig) minOrig = oMs;
+      if (oMs > maxOrig) maxOrig = oMs;
+    }
+    if (Number.isFinite(minOrig) && Number.isFinite(maxOrig)) {
+      return { startMs: minOrig, endMs: maxOrig };
+    }
+    const effTOffset = sensorTimeOffsets?.[targetSensor] ?? timeOffset ?? 0;
+    const tShiftMs = (typeof effTOffset === 'number' ? effTOffset : 0) * 3600000;
+    return { startMs: rangeStartMs - tShiftMs, endMs: rangeEndMs - tShiftMs };
+  };
+
   const applyPartialOffset = () => {
     const targetSensor = getSingleTargetSensorOrWarn();
     if (!targetSensor) return;
     if (!localOffset || Number.isNaN(localOffset) || localOffset === 0) return;
     if (records.length === 0) return;
 
-    let startMs, endMs;
-
-    if (zoomDomain) {
-        startMs = zoomDomain.start;
-        endMs = zoomDomain.end;
-    } else {
-        startMs = records[0].timestamp.getTime();
-        endMs = records[records.length - 1].timestamp.getTime();
-    }
+    const { startMs, endMs } = zoomDomain
+      ? resolveOrigBoundsForRange(zoomDomain.start, zoomDomain.end, targetSensor)
+      : resolveOrigBoundsForRange(records[0].timestamp.getTime(), records[records.length - 1].timestamp.getTime(), targetSensor);
 
     const newMods = [...modifiers, { startMs, endMs, sensor: targetSensor, offset: localOffset, scale: 1 }];
     setModifiers(newMods);
@@ -6675,15 +6711,9 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     if (!localTimeOffset || Number.isNaN(localTimeOffset) || localTimeOffset === 0) return;
     if (records.length === 0) return;
 
-    let startMs, endMs;
-
-    if (zoomDomain) {
-        startMs = zoomDomain.start;
-        endMs = zoomDomain.end;
-    } else {
-        startMs = records[0].timestamp.getTime();
-        endMs = records[records.length - 1].timestamp.getTime();
-    }
+    const { startMs, endMs } = zoomDomain
+      ? resolveOrigBoundsForRange(zoomDomain.start, zoomDomain.end, targetSensor)
+      : resolveOrigBoundsForRange(records[0].timestamp.getTime(), records[records.length - 1].timestamp.getTime(), targetSensor);
 
     const newMods = [...modifiers, { startMs, endMs, sensor: targetSensor, offset: 0, scale: 1, timeOffset: localTimeOffset }];
     setModifiers(newMods);
@@ -6691,6 +6721,189 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     const appliedVal = localTimeOffset;
     setLocalTimeOffset(0);
     showFeedback(`Time offset (${appliedVal} jam) diterapkan pada ${targetSensor} (${zoomDomain ? 'area zoom' : 'seluruh data'}).`);
+  };
+
+  const autoAlignSegmentTimeOffsets = () => {
+    const targetSensor = getSingleTargetSensorOrWarn();
+    if (!targetSensor || !records.length) return;
+
+    const refModel = onTheFlyPredModel ?? fitOnTheFlyPredictionModel(records, validCache, predRefSensorName || targetSensor, selectedSensor);
+    if (!refModel || !refModel.hasRoughHarm) {
+      showFeedback('Model prediksi harmonik belum tersedia (butuh segmen kontinu acuan minimal 14 hari).');
+      return;
+    }
+
+    const rangeStartMs = zoomDomain ? zoomDomain.start : records[0].timestamp.getTime();
+    const rangeEndMs = zoomDomain ? zoomDomain.end : records[records.length - 1].timestamp.getTime();
+
+    type SegPt = { timeMs: number; origTimeMs: number; val: number };
+    const pts: SegPt[] = [];
+    for (let i = 0; i < records.length; i++) {
+      const r = records[i];
+      const tMs = r.timestamp.getTime();
+      if (tMs < rangeStartMs || tMs > rangeEndMs) continue;
+      const v = validCache?.[targetSensor]?.[i]?.filtered ?? (targetSensor === selectedSensor ? r.filtered : undefined) ?? r.allSamples?.[targetSensor];
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        pts.push({
+          timeMs: tMs,
+          origTimeMs: typeof r.origTimeMs === 'number' ? r.origTimeMs : tMs,
+          val: v
+        });
+      }
+    }
+
+    if (pts.length < 12) {
+      showFeedback(`Data valid pada sensor ${targetSensor} tidak cukup untuk penyelarasan waktu otomatis.`);
+      return;
+    }
+
+    const diffs: number[] = [];
+    const diffLimit = Math.min(pts.length - 1, 500);
+    for (let i = 0; i < diffLimit; i++) {
+      const d = pts[i + 1].timeMs - pts[i].timeMs;
+      if (d > 0) diffs.push(d);
+    }
+    diffs.sort((a, b) => a - b);
+    const dtMs = diffs.length > 0 ? diffs[Math.floor(diffs.length / 2)] : 3600000;
+    const gapSplitMs = Math.max(6 * 3600000, Math.min(24 * 3600000, dtMs * 12));
+
+    const segments: SegPt[][] = [];
+    let curSeg: SegPt[] = [pts[0]];
+    for (let i = 1; i < pts.length; i++) {
+      if (pts[i].timeMs - pts[i - 1].timeMs > gapSplitMs) {
+        segments.push(curSeg);
+        curSeg = [pts[i]];
+      } else {
+        curSeg.push(pts[i]);
+      }
+    }
+    if (curSeg.length > 0) segments.push(curSeg);
+
+    const anchorStartMs = refModel.baseTimeRef + refModel.predStartH * 3600000;
+    const anchorEndMs = refModel.baseTimeRef + refModel.predEndH * 3600000;
+
+    const detectedMods: PartialModifier[] = [];
+    const summaryItems: string[] = [];
+
+    for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+      const seg = segments[sIdx];
+      const segStartMs = seg[0].timeMs;
+      const segEndMs = seg[seg.length - 1].timeMs;
+      const segDurMs = segEndMs - segStartMs;
+      if (seg.length < 12 || segDurMs < 6 * 3600000) continue;
+
+      if (targetSensor === refModel.sourceSensor && refModel.didPrioritize) {
+        const overlapStart = Math.max(segStartMs, anchorStartMs);
+        const overlapEnd = Math.min(segEndMs, anchorEndMs);
+        if (overlapEnd > overlapStart && (overlapEnd - overlapStart) >= segDurMs * 0.8) {
+          continue;
+        }
+      }
+
+      const maxEval = 480;
+      const step = seg.length > maxEval ? Math.ceil(seg.length / maxEval) : 1;
+      const samplePts: SegPt[] = [];
+      for (let i = 0; i < seg.length; i += step) {
+        samplePts.push(seg[i]);
+      }
+
+      const M = samplePts.length;
+      let obsSum = 0;
+      for (let i = 0; i < M; i++) obsSum += samplePts[i].val;
+      const obsMean = obsSum / M;
+      const obsCentered = new Float64Array(M);
+      let obsVar = 0;
+      for (let i = 0; i < M; i++) {
+        const dv = samplePts[i].val - obsMean;
+        obsCentered[i] = dv;
+        obsVar += dv * dv;
+      }
+      if (obsVar <= 1e-6) continue;
+
+      const evalLag = (lagHours: number) => {
+        const lagMs = lagHours * 3600000;
+        const pArr = new Float64Array(M);
+        let pSum = 0;
+        for (let i = 0; i < M; i++) {
+          const pv = evaluatePredictionAt(refModel, samplePts[i].timeMs + lagMs);
+          pArr[i] = pv;
+          pSum += pv;
+        }
+        const pMean = pSum / M;
+        let pVar = 0, cov = 0, sse = 0;
+        for (let i = 0; i < M; i++) {
+          const dp = pArr[i] - pMean;
+          const dObs = obsCentered[i];
+          pVar += dp * dp;
+          cov += dObs * dp;
+          const err = dObs - dp;
+          sse += err * err;
+        }
+        const rmse = Math.sqrt(sse / M);
+        const corr = pVar > 1e-9 ? cov / Math.sqrt(obsVar * pVar) : 0;
+        return { lag: lagHours, rmse, corr };
+      };
+
+      const zeroStats = evalLag(0);
+      let best = zeroStats;
+      let bestScore = zeroStats.rmse;
+
+      for (let lag = -24; lag <= 24; lag += 0.5) {
+        if (lag === 0) continue;
+        const st = evalLag(lag);
+        const score = st.rmse + 0.0008 * Math.abs(lag);
+        if (score < bestScore) {
+          bestScore = score;
+          best = st;
+        }
+      }
+
+      if (dtMs <= 900000 && best.lag !== 0) {
+        const baseRmse = best.rmse;
+        for (const delta of [-0.25, 0.25]) {
+          const fineLag = best.lag + delta;
+          if (fineLag === 0 || fineLag < -24 || fineLag > 24) continue;
+          const st = evalLag(fineLag);
+          if (st.rmse < baseRmse * 0.97 && st.corr >= best.corr) {
+            best = st;
+          }
+        }
+      }
+
+      if (
+        best.lag !== 0 &&
+        best.corr >= 0.7 &&
+        best.rmse < zeroStats.rmse * 0.75 &&
+        (zeroStats.rmse - best.rmse) >= 0.05
+      ) {
+        let minOrig = Infinity;
+        let maxOrig = -Infinity;
+        for (let i = 0; i < seg.length; i++) {
+          if (seg[i].origTimeMs < minOrig) minOrig = seg[i].origTimeMs;
+          if (seg[i].origTimeMs > maxOrig) maxOrig = seg[i].origTimeMs;
+        }
+        detectedMods.push({
+          startMs: minOrig,
+          endMs: maxOrig,
+          sensor: targetSensor,
+          offset: 0,
+          scale: 1,
+          timeOffset: best.lag
+        });
+        const labelStart = formatUTC(new Date(segStartMs), 'dd/MM/yy');
+        summaryItems.push(`${labelStart}: ${best.lag > 0 ? '+' : ''}${best.lag} jam`);
+      }
+    }
+
+    if (detectedMods.length === 0) {
+      showFeedback(`Semua segmen data pada ${targetSensor} sudah selaras waktu dengan kurva prediksi (tidak ditemukan offset waktu signifikan).`);
+      return;
+    }
+
+    const newMods = [...modifiers, ...detectedMods];
+    setModifiers(newMods);
+    applyModificationWithSensor(targetSensor, newMods);
+    showFeedback(`Auto Time-Offset selesai pada ${targetSensor}: ${detectedMods.length} segmen diselaraskan (${summaryItems.slice(0, 4).join(', ')}${summaryItems.length > 4 ? ', ...' : ''}).`);
   };
 
   const computePartialOffset = () => {
@@ -6728,16 +6941,9 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     if (!scaleFactor || Number.isNaN(scaleFactor)) return;
     if (records.length === 0) return;
     
-    let startMs, endMs;
-    
-    if (zoomDomain) {
-        startMs = zoomDomain.start;
-        endMs = zoomDomain.end;
-    } else {
-        // Apply globally if no zoom domain is selected
-        startMs = records[0].timestamp.getTime();
-        endMs = records[records.length - 1].timestamp.getTime();
-    }
+    const { startMs, endMs } = zoomDomain
+      ? resolveOrigBoundsForRange(zoomDomain.start, zoomDomain.end, targetSensor)
+      : resolveOrigBoundsForRange(records[0].timestamp.getTime(), records[records.length - 1].timestamp.getTime(), targetSensor);
 
     const newMods = [...modifiers, { startMs, endMs, sensor: targetSensor, offset: 0, scale: scaleFactor, referenceSensor: scaleReference || undefined }];
     setModifiers(newMods);
@@ -7214,7 +7420,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                     <span>Targeted Time Offset (Hr)</span>
                     <Clock size={12}/>
                 </label>
-                <div className="flex gap-2">
+                <div className="flex gap-1.5">
                     <input 
                         type="number" step="0.5"
                         value={Number.isNaN(localTimeOffset) ? '' : localTimeOffset}
@@ -7222,6 +7428,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                         className="min-w-0 flex-1 bg-white border border-indigo-200 rounded-lg px-2 py-1.5 text-xs font-bold text-slate-700 outline-none"
                         placeholder="Offset (Hr)"
                     />
+                    <button onClick={autoAlignSegmentTimeOffsets} className="flex-none p-1 px-2 border border-indigo-200 text-indigo-600 rounded-lg text-[9px] font-extrabold bg-white hover:bg-indigo-100 transition-colors" title="Deteksi & sinkronkan offset waktu otomatis per segmen terhadap prediksi on-the-fly">AUTO</button>
                     <button onClick={applyLocalTimeOffset} className="flex-none p-1 px-3 bg-indigo-600 text-white rounded-lg text-[9px] font-extrabold hover:bg-indigo-700 transition-colors shadow-sm">FIX</button>
                 </div>
              </div>
