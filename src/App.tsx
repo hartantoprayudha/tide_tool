@@ -1477,7 +1477,7 @@ export default function App() {
 
         for (let i = 0; i < rawRows.length; i++) {
           const row = rawRows[i];
-          let tsStr = String(row['Timestamp'] || row[0] || "").trim();
+          let tsStr = String(row['Timestamp'] ?? row['TimeStamp'] ?? row['timestamp'] ?? row[0] ?? "").trim();
           tsStr = tsStr.replace(/\s+/g, ' ');
 
           let dateObj: Date = new Date(NaN);
@@ -3027,10 +3027,12 @@ export default function App() {
                     }
                 }
                 
-                // Fallback to PapaParse for standard CSVs
+                // Fallback to PapaParse for standard CSVs and headered TSV/TXT files
                 Papa.parse(file, {
                   header: true,
-                  skipEmptyLines: true,
+                  skipEmptyLines: 'greedy',
+                  delimitersToGuess: ['\t', ',', ';', '|'],
+                  transformHeader: (h: string) => h.replace(/^\uFEFF/, '').trim(),
                   worker: false, // Disabled to prevent postMessage structured clone out-of-memory on huge files
                   complete: resolve,
                   error: reject
@@ -3096,11 +3098,81 @@ export default function App() {
           setStationId("");
         }
 
-        const fields = results[0].meta.fields || [];
-        const detectedSensors = fields.filter((f:string) => {
-           const lowerF = f.toLowerCase();
-           return lowerF.includes('(m)') || lowerF.includes('(cm)') || lowerF.startsWith('sensor');
+        const fields = (results[0].meta.fields || []).map((f: string) => f.replace(/^\uFEFF/, '').trim());
+        const tsField = fields.find((f: string) => {
+          const lf = f.toLowerCase();
+          return lf === 'timestamp' || lf === 'time stamp' || lf === 'datetime' || lf === 'date time' || lf === 'date/time' || lf === 'waktu' || lf === 'tgl';
         });
+        if (tsField && tsField !== 'Timestamp') {
+          mergedData = mergedData.map((row) => ({ ...row, Timestamp: String(row[tsField] ?? '').trim() }));
+        }
+
+        const metaCols = new Set([
+          'recid', 'stationid', 'station_id', 'id_sta', 'timestamp', 'time stamp',
+          'datetime', 'date time', 'date/time', 'waktu', 'tgl', 'date', 'time',
+          'createdata', 'createby', 'last_update', 'updateby', 'prediction',
+          'source', 'operator', 'remark', 'notes', 'flag', 'status', 'no', 'index', 'id',
+          'year', 'month', 'day', 'hour', 'minute', 'second', 'tahun', 'bulan', 'hari', 'jam', 'menit', 'detik'
+        ]);
+        const isNumericColumn = (col: string) => {
+          let checked = 0;
+          let numeric = 0;
+          for (let i = 0; i < mergedData.length && checked < 100; i++) {
+            const raw = mergedData[i]?.[col];
+            if (raw === null || raw === undefined || String(raw).trim() === '') continue;
+            checked++;
+            const val = parseFloat(String(raw).trim().replace(',', '.'));
+            if (Number.isFinite(val)) numeric++;
+          }
+          return checked > 0 && numeric / checked >= 0.5;
+        };
+
+        const rawDetectedSensors = fields.filter((f: string) => {
+          const lowerF = f.toLowerCase();
+          if (lowerF.includes('(m)') || lowerF.includes('(cm)') || lowerF.startsWith('sensor')) return true;
+          if (f === tsField || metaCols.has(lowerF) || lowerF.startsWith('ercd')) return false;
+          return isNumericColumn(f);
+        });
+
+        const renameMap: Record<string, string> = {};
+        const detectedSensors = rawDetectedSensors.map((col: string) => {
+          const lowerF = col.toLowerCase();
+          if (lowerF.includes('(m)') || lowerF.includes('(cm)')) return col;
+          const absVals: number[] = [];
+          let intCount = 0;
+          const step = Math.max(1, Math.floor(mergedData.length / 200));
+          for (let i = 0; i < mergedData.length && absVals.length < 200; i += step) {
+            const raw = mergedData[i]?.[col];
+            if (raw === null || raw === undefined || String(raw).trim() === '') continue;
+            const val = parseFloat(String(raw).trim().replace(',', '.'));
+            if (!Number.isFinite(val) || Math.abs(val) >= 900) continue;
+            absVals.push(Math.abs(val));
+            if (Number.isInteger(val)) intCount++;
+          }
+          if (absVals.length === 0) return col;
+          absVals.sort((a, b) => a - b);
+          const maxAbs = absVals[absVals.length - 1];
+          const p90Abs = absVals[Math.min(absVals.length - 1, Math.floor(absVals.length * 0.9))];
+          const intRatio = intCount / absVals.length;
+          if (maxAbs > 15 || (absVals.length >= 3 && intRatio >= 0.9 && p90Abs >= 10)) {
+            const newName = `${col} (cm)`;
+            renameMap[col] = newName;
+            return newName;
+          }
+          return col;
+        });
+
+        const renameKeys = Object.keys(renameMap);
+        if (renameKeys.length > 0) {
+          mergedData = mergedData.map((row) => {
+            const copy = { ...row };
+            for (const oldKey of renameKeys) {
+              copy[renameMap[oldKey]] = copy[oldKey];
+            }
+            return copy;
+          });
+        }
+
         setAvailableSensors(detectedSensors);
         setVisibleSensors(detectedSensors);
         const initialSensor = detectedSensors.length > 0 ? detectedSensors[0] : '';
@@ -3117,8 +3189,8 @@ export default function App() {
         setValidCache({});
         let initialFilterWindow = 15;
         if (mergedData.length > 1) {
-            const ts1 = new Date(mergedData[0]['Timestamp'] || mergedData[0][0]).getTime();
-            const ts2 = new Date(mergedData[1]['Timestamp'] || mergedData[1][0]).getTime();
+            const ts1 = new Date(String(mergedData[0]['Timestamp'] ?? mergedData[0]['TimeStamp'] ?? mergedData[0][0] ?? '').replace(' ', 'T')).getTime();
+            const ts2 = new Date(String(mergedData[1]['Timestamp'] ?? mergedData[1]['TimeStamp'] ?? mergedData[1][0] ?? '').replace(' ', 'T')).getTime();
             if (!isNaN(ts1) && !isNaN(ts2)) {
                 const diffMins = Math.round(Math.abs(ts2 - ts1) / 60000);
                 if (diffMins >= 60) initialFilterWindow = 60;
