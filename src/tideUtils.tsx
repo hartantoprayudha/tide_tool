@@ -53,7 +53,8 @@ export const createDefaultDashboardViewState = (): DashboardViewState => ({
   hiddenLines: {
     combined: true,
     interpolated: true,
-    predictedLevel: false
+    predictedLevel: false,
+    predictedDetrended: true
   },
   vZoom: 1,
   scaleFactor: 1.0,

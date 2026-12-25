@@ -108,6 +108,7 @@ interface TideRecord {
   interpolated: number;
   isOutlier: boolean;
   predictedLevel?: number;
+  predictedDetrended?: number;
   allSamples?: Record<string, number>;
   outlierSamples?: Record<string, number>;
   origTimeMs?: number;
@@ -941,7 +942,99 @@ interface OnTheFlyPredictionModel {
   roughAmpsA: number[];
   roughAmpsB: number[];
   hasRoughHarm: boolean;
+  trendTimes: number[];
+  trendVals: number[];
+  trendFreqs: number[];
+  trendAmpsA: number[];
+  trendAmpsB: number[];
+  hasTrendHarm: boolean;
 }
+
+const buildSmoothedBaseline = (
+  samples: PrioritySegmentSample[],
+  subtractTideAt?: (timeMs: number) => number
+): { times: number[]; vals: number[] } => {
+  if (!samples.length) return { times: [], vals: [] };
+  const t0 = samples[0].timeMs;
+  const tEnd = samples[samples.length - 1].timeMs;
+  const spanHours = Math.max(1, (tEnd - t0) / 3600000);
+  const binHours = Math.max(1, Math.ceil(spanHours / 20000));
+  const binMs = binHours * 3600000;
+  const gapSplitMs = Math.max(72 * 3600000, binMs * 3);
+
+  const buckets: { timeMs: number; val: number }[] = [];
+  let curBin = -1;
+  let bSum = 0;
+  let bCnt = 0;
+  let bTimeSum = 0;
+
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    const bIdx = Math.floor((s.timeMs - t0) / binMs);
+    const v = subtractTideAt ? (s.value - subtractTideAt(s.timeMs)) : s.value;
+    if (!Number.isFinite(v)) continue;
+    if (bIdx !== curBin) {
+      if (bCnt > 0) buckets.push({ timeMs: bTimeSum / bCnt, val: bSum / bCnt });
+      curBin = bIdx;
+      bSum = v;
+      bCnt = 1;
+      bTimeSum = s.timeMs;
+    } else {
+      bSum += v;
+      bCnt++;
+      bTimeSum += s.timeMs;
+    }
+  }
+  if (bCnt > 0) buckets.push({ timeMs: bTimeSum / bCnt, val: bSum / bCnt });
+  if (!buckets.length) return { times: [], vals: [] };
+
+  const halfWin = Math.max(1, Math.round(24 / binHours));
+  const times: number[] = [];
+  const vals: number[] = [];
+  let gStart = 0;
+
+  const flushGroup = (start: number, end: number) => {
+    const len = end - start;
+    if (len <= 0) return;
+    const prefix = new Float64Array(len + 1);
+    for (let i = 0; i < len; i++) prefix[i + 1] = prefix[i] + buckets[start + i].val;
+    for (let i = 0; i < len; i++) {
+      const lo = Math.max(0, i - halfWin);
+      const hi = Math.min(len - 1, i + halfWin);
+      times.push(buckets[start + i].timeMs);
+      vals.push((prefix[hi + 1] - prefix[lo]) / (hi - lo + 1));
+    }
+  };
+
+  for (let i = 1; i < buckets.length; i++) {
+    if (buckets[i].timeMs - buckets[i - 1].timeMs > gapSplitMs) {
+      flushGroup(gStart, i);
+      gStart = i;
+    }
+  }
+  flushGroup(gStart, buckets.length);
+  return { times, vals };
+};
+
+const evalBaselineAt = (times: number[], vals: number[], timeMs: number, fallback: number): number => {
+  const n = times.length;
+  if (n === 0) return fallback;
+  if (timeMs <= times[0]) return vals[0];
+  if (timeMs >= times[n - 1]) return vals[n - 1];
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (times[mid] <= timeMs) lo = mid;
+    else hi = mid;
+  }
+  const dt = times[hi] - times[lo];
+  if (dt <= 0) return vals[lo];
+  if (dt > 7 * 24 * 3600000) {
+    return (timeMs - times[lo]) <= (times[hi] - timeMs) ? vals[lo] : vals[hi];
+  }
+  return vals[lo] + (vals[hi] - vals[lo]) * ((timeMs - times[lo]) / dt);
+};
 
 const fitOnTheFlyPredictionModel = (
   records: TideRecord[],
@@ -1051,6 +1144,79 @@ const fitOnTheFlyPredictionModel = (
     }
   }
 
+  // Trend-following model: smooth baseline across all gap-free segments (never split at Jan 1) + tidal harmonics (f >= 0.02 cph)
+  const diffsT: number[] = [];
+  for (let i = 0; i < Math.min(samples.length - 1, 500); i++) {
+    const d = samples[i + 1].timeMs - samples[i].timeMs;
+    if (d > 0) diffsT.push(d);
+  }
+  diffsT.sort((a, b) => a - b);
+  const medDtMs = diffsT.length > 0 ? diffsT[Math.floor(diffsT.length / 2)] : 3600000;
+  const realGapMs = Math.max(72 * 3600000, Math.min(7 * 24 * 3600000, medDtMs * 24));
+  let longestSeg: PrioritySegmentSample[] = [samples[0]];
+  let curSeg: PrioritySegmentSample[] = [samples[0]];
+  for (let i = 1; i < samples.length; i++) {
+    if (samples[i].timeMs - samples[i - 1].timeMs > realGapMs) {
+      if (curSeg.length > longestSeg.length) longestSeg = curSeg;
+      curSeg = [samples[i]];
+    } else {
+      curSeg.push(samples[i]);
+    }
+  }
+  if (curSeg.length > longestSeg.length) longestSeg = curSeg;
+
+  const initialBase = buildSmoothedBaseline(samples);
+  let trendTimes = initialBase.times;
+  let trendVals = initialBase.vals;
+  let trendFreqs: number[] = [];
+  let trendAmpsA: number[] = [];
+  let trendAmpsB: number[] = [];
+  const longestSpanHours = longestSeg.length > 1
+    ? (longestSeg[longestSeg.length - 1].timeMs - longestSeg[0].timeMs) / 3600000
+    : 0;
+
+  if (longestSpanHours >= 14 * 24 && longestSeg.length >= 12) {
+    const rayleighT = 1.0 / Math.max(1, longestSpanHours);
+    const tidePriority = ['M2', 'S2', 'K1', 'O1', 'N2', 'K2', 'P1', 'M4', 'MS4', 'Q1', 'J1', '2N2', 'MU2', 'NU2', 'L2', 'T2', 'S4', 'M6', 'S6', 'MN4', 'E2', 'La2', 'M3', 'M8', 'MKS2', 'N4', 'R2', 'S1'];
+    const trendComps: string[] = [];
+    for (let i = 0; i < tidePriority.length; i++) {
+      const c = tidePriority[i];
+      if (!HARMONIC_FREQS[c] || HARMONIC_FREQS[c].f < 0.02) continue;
+      if (!trendComps.some(ex => Math.abs(HARMONIC_FREQS[c].f - HARMONIC_FREQS[ex].f) < rayleighT)) {
+        trendComps.push(c);
+      }
+    }
+    const maxTrendComps = Math.max(1, Math.floor((longestSeg.length - 3) / 4));
+    const fittedTrendComps = trendComps.slice(0, maxTrendComps);
+    const stepT = longestSeg.length > 12000 ? Math.ceil(longestSeg.length / 12000) : 1;
+    const tHList: number[] = [];
+    const yResList: number[] = [];
+    for (let i = 0; i < longestSeg.length; i += stepT) {
+      const s = longestSeg[i];
+      tHList.push((s.timeMs - baseTimeRef) / 3600000);
+      yResList.push(s.value - evalBaselineAt(initialBase.times, initialBase.vals, s.timeMs, predBaseMean));
+    }
+    const trendSol = solveLeastSquares(tHList, yResList, fittedTrendComps);
+    if (trendSol.length > 1 && fittedTrendComps.length > 0) {
+      trendFreqs = fittedTrendComps.map(comp => 2 * Math.PI * (HARMONIC_FREQS[comp]?.f || 0));
+      trendAmpsA = fittedTrendComps.map((_, i) => trendSol[1 + 2 * i] || 0);
+      trendAmpsB = fittedTrendComps.map((_, i) => trendSol[1 + 2 * i + 1] || 0);
+      const refinedBase = buildSmoothedBaseline(samples, (tMs) => {
+        const tH = (tMs - baseTimeRef) / 3600000;
+        let tv = 0;
+        for (let i = 0; i < trendFreqs.length; i++) {
+          const arg = trendFreqs[i] * tH;
+          tv += trendAmpsA[i] * Math.cos(arg) + trendAmpsB[i] * Math.sin(arg);
+        }
+        return tv;
+      });
+      if (refinedBase.times.length > 0) {
+        trendTimes = refinedBase.times;
+        trendVals = refinedBase.vals;
+      }
+    }
+  }
+
   const hasRoughHarm = !predIsInsufficient && roughSolution.length > 0 && roughCompsToFit.length > 0;
   return {
     sourceSensor,
@@ -1064,20 +1230,37 @@ const fitOnTheFlyPredictionModel = (
     roughFreqs: roughCompsToFit.map(comp => 2 * Math.PI * (HARMONIC_FREQS[comp]?.f || 0)),
     roughAmpsA: roughCompsToFit.map((_, i) => roughSolution[1 + 2 * i] || 0),
     roughAmpsB: roughCompsToFit.map((_, i) => roughSolution[1 + 2 * i + 1] || 0),
-    hasRoughHarm
+    hasRoughHarm,
+    trendTimes,
+    trendVals,
+    trendFreqs,
+    trendAmpsA,
+    trendAmpsB,
+    hasTrendHarm: trendFreqs.length > 0
   };
 };
 
-const evaluatePredictionAt = (model: OnTheFlyPredictionModel, timeMs: number): number => {
+const evaluatePredictionAt = (
+  model: OnTheFlyPredictionModel,
+  timeMs: number,
+  mode: 'trend' | 'detrended' = 'trend'
+): number => {
   const tHour = (timeMs - model.baseTimeRef) / 3600000;
-  const slopeDeltaH = model.didPrioritize
-    ? (Math.max(model.predStartH, Math.min(model.predEndH, tHour)) - model.predMidH)
-    : (tHour - model.predMidH);
-  let val = model.roughZ0 + model.predSlope * slopeDeltaH;
-  if (model.hasRoughHarm) {
-    for (let i = 0; i < model.roughFreqs.length; i++) {
-      const arg = model.roughFreqs[i] * tHour;
-      val += model.roughAmpsA[i] * Math.cos(arg) + model.roughAmpsB[i] * Math.sin(arg);
+  if (mode === 'detrended') {
+    let val = model.roughZ0;
+    if (model.hasRoughHarm) {
+      for (let i = 0; i < model.roughFreqs.length; i++) {
+        const arg = model.roughFreqs[i] * tHour;
+        val += model.roughAmpsA[i] * Math.cos(arg) + model.roughAmpsB[i] * Math.sin(arg);
+      }
+    }
+    return val;
+  }
+  let val = evalBaselineAt(model.trendTimes, model.trendVals, timeMs, model.roughZ0);
+  if (model.hasTrendHarm) {
+    for (let i = 0; i < model.trendFreqs.length; i++) {
+      const arg = model.trendFreqs[i] * tHour;
+      val += model.trendAmpsA[i] * Math.cos(arg) + model.trendAmpsB[i] * Math.sin(arg);
     }
   }
   return val;
@@ -5252,6 +5435,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     let predSum = 0;
     let predCount = 0;
     
+    const activePredMode: 'trend' | 'detrended' = (hiddenLines.predictedLevel && !hiddenLines.predictedDetrended) ? 'detrended' : 'trend';
     records.forEach((r: any, i: number) => {
         const timeMs = r.timestamp.getTime();
         if (zoomDomain) {
@@ -5262,7 +5446,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
             sum += v;
             count++;
         }
-        const pVal = onTheFlyPredModel ? evaluatePredictionAt(onTheFlyPredModel, timeMs) : r.predictedLevel;
+        const pVal = onTheFlyPredModel ? evaluatePredictionAt(onTheFlyPredModel, timeMs, activePredMode) : r.predictedLevel;
         if (typeof pVal === 'number' && !isNaN(pVal)) {
             predSum += pVal;
             predCount++;
@@ -5272,7 +5456,8 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     if (count > 0) {
         const msl = sum / count;
         const predMsl = predCount > 0 ? predSum / predCount : null;
-        setMslResult(`Muka Laut Rerata (${targetSensor}): ${msl.toFixed(4)} m${predMsl !== null ? ` | Rough Pred (${predRefSensorName}): ${predMsl.toFixed(4)} m` : ''}`);
+        const predModeLbl = activePredMode === 'detrended' ? 'Detrended' : 'Trend';
+        setMslResult(`Muka Laut Rerata (${targetSensor}): ${msl.toFixed(4)} m${predMsl !== null ? ` | Prediksi ${predModeLbl} (${predRefSensorName}): ${predMsl.toFixed(4)} m` : ''}`);
     } else {
         setMslResult("Tidak ada data valid yang dapat dihitung di area ini.");
     }
@@ -5317,17 +5502,18 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
 
     // Tier 1: On-the-fly Predicted curve from chosen reference sensor (or stored predictedLevel)
     let tier1Count = 0;
+    const activePredMode: 'trend' | 'detrended' = (hiddenLines.predictedLevel && !hiddenLines.predictedDetrended) ? 'detrended' : 'trend';
     if (onTheFlyPredModel) {
       for (let i = 0; i < records.length; i++) {
         const tMs = records[i].timestamp.getTime();
-        const pVal = evaluatePredictionAt(onTheFlyPredModel, tMs);
+        const pVal = evaluatePredictionAt(onTheFlyPredModel, tMs, activePredMode);
         if (Number.isFinite(pVal)) {
           predSeries[i] = pVal;
           if (tMs >= rangeStartMs && tMs <= rangeEndMs) tier1Count++;
         }
       }
       if (tier1Count > 0) {
-        sourceLabel = `Kurva Prediksi Grafik (${onTheFlyPredModel.sourceSensor})`;
+        sourceLabel = `Kurva Prediksi ${activePredMode === 'detrended' ? 'Detrended' : 'Trend'} (${onTheFlyPredModel.sourceSensor})`;
       }
     } else {
       for (let i = 0; i < records.length; i++) {
@@ -6338,6 +6524,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
   const handleLegendClick = (e: any) => {
     let key = e.dataKey;
     if (e.value === "Sea Level Trend") key = "trendline";
+    else if (typeof e.value === 'string' && e.value.startsWith("Predicted (Detrended")) key = "predictedDetrended";
     else if (e.value === "Predicted" || (typeof e.value === 'string' && e.value.startsWith("Predicted ("))) key = "predictedLevel";
     else if (e.value === "Combined") key = "combined";
     else if (e.value === "Interpolated") key = "interpolated";
@@ -6518,7 +6705,8 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         ...bucketRecord,
         originalIndex: i,
         timeMs,
-        predictedLevel: onTheFlyPredModel ? evaluatePredictionAt(onTheFlyPredModel, timeMs) : bucketRecord.predictedLevel,
+        predictedLevel: onTheFlyPredModel ? evaluatePredictionAt(onTheFlyPredModel, timeMs, 'trend') : bucketRecord.predictedLevel,
+        predictedDetrended: onTheFlyPredModel ? evaluatePredictionAt(onTheFlyPredModel, timeMs, 'detrended') : undefined,
         trendline: buildTrendVal(timeMs, bucketRecord)
       });
 
@@ -6844,7 +7032,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         const pArr = new Float64Array(M);
         let pSum = 0;
         for (let i = 0; i < M; i++) {
-          const pv = evaluatePredictionAt(refModel, samplePts[i].timeMs + lagMs);
+          const pv = evaluatePredictionAt(refModel, samplePts[i].timeMs + lagMs, 'detrended');
           pArr[i] = pv;
           pSum += pv;
         }
@@ -7109,6 +7297,10 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
             if (d.predictedLevel < min) min = d.predictedLevel;
             if (d.predictedLevel > max) max = d.predictedLevel;
         }
+        if (!hiddenLines.predictedDetrended && typeof d.predictedDetrended === 'number' && Number.isFinite(d.predictedDetrended)) {
+            if (d.predictedDetrended < min) min = d.predictedDetrended;
+            if (d.predictedDetrended > max) max = d.predictedDetrended;
+        }
         if (!hiddenLines.combined && typeof d.combined === 'number' && Number.isFinite(d.combined)) {
             if (d.combined < min) min = d.combined;
             if (d.combined > max) max = d.combined;
@@ -7136,7 +7328,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         center - (span / vZoom),
         center + (span / vZoom)
     ];
-  }, [displayData, datums, vZoom, yZoomDomain, activePlotSensors, hiddenLines.predictedLevel, hiddenLines.combined, hiddenLines.interpolated]);
+  }, [displayData, datums, vZoom, yZoomDomain, activePlotSensors, hiddenLines.predictedLevel, hiddenLines.predictedDetrended, hiddenLines.combined, hiddenLines.interpolated]);
 
   latestChartBoundsRef.current = {
     xMin: zoomDomain ? zoomDomain.start : (records[0]?.timestamp?.getTime() || 0),
@@ -7883,7 +8075,8 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-[10px] font-black text-slate-500 uppercase tracking-wider">Garis Analisis:</span>
             {[
-              { key: 'predictedLevel', label: 'Predicted', color: '#0a0a0a' },
+              { key: 'predictedLevel', label: 'Predicted (Trend)', color: '#0a0a0a' },
+              { key: 'predictedDetrended', label: 'Predicted (Detrended)', color: '#ea580c' },
               { key: 'trendline', label: 'Sea Level Trend', color: '#ef4444' },
               { key: 'combined', label: 'Combined', color: '#F5BF03' },
               { key: 'interpolated', label: 'Interpolated', color: '#800000' }
@@ -8247,14 +8440,25 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                       <div className="bg-white/95 backdrop-blur-sm border border-slate-200 p-3 rounded-xl shadow-lg ring-1 ring-black/5 pointer-events-none min-w-[200px]">
                         <p className="font-bold text-slate-700 text-xs mb-2 pb-2 border-b border-slate-100">Waktu: {formatUTC(new Date(Number(label)), 'dd/MM/yyyy HH:mm:ss')}</p>
                         <div className="space-y-2 w-full">
-                          {data.predictedLevel !== undefined && !isNaN(data.predictedLevel) && (
+                          {!hiddenLines.predictedLevel && data.predictedLevel !== undefined && !isNaN(data.predictedLevel) && (
                               <div className="flex items-center justify-between gap-6 text-[11px]">
                                 <div className="flex items-center gap-2">
                                   <div className="w-2.5 h-2.5 rounded-sm bg-[#0a0a0a]" />
-                                  <span className="font-semibold text-slate-600">Predicted ({predRefSensorName})</span>
+                                  <span className="font-semibold text-slate-600">Predicted Trend ({predRefSensorName})</span>
                                 </div>
                                 <span className="font-bold text-slate-800 font-mono">
                                   {data.predictedLevel.toFixed(3)} m
+                                </span>
+                              </div>
+                          )}
+                          {!hiddenLines.predictedDetrended && data.predictedDetrended !== undefined && !isNaN(data.predictedDetrended) && (
+                              <div className="flex items-center justify-between gap-6 text-[11px]">
+                                <div className="flex items-center gap-2">
+                                  <div className="w-2.5 h-2.5 rounded-sm bg-[#ea580c]" />
+                                  <span className="font-semibold text-slate-600">Predicted Detrended ({predRefSensorName})</span>
+                                </div>
+                                <span className="font-bold text-slate-800 font-mono">
+                                  {data.predictedDetrended.toFixed(3)} m
                                 </span>
                               </div>
                           )}
@@ -8344,9 +8548,12 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                 formatter={(value: string) => {
                   let isHidden = false;
                   let displayLabel = value;
-                  if (value === "Predicted") {
+                  if (value === "Predicted" || (typeof value === 'string' && value.startsWith("Predicted (Trend"))) {
                     isHidden = !!hiddenLines["predictedLevel"];
-                    displayLabel = predRefSensorName ? `Predicted (${predRefSensorName})` : "Predicted";
+                    displayLabel = predRefSensorName ? `Predicted (Trend - ${predRefSensorName})` : "Predicted (Trend)";
+                  } else if (typeof value === 'string' && value.startsWith("Predicted (Detrended")) {
+                    isHidden = !!hiddenLines["predictedDetrended"];
+                    displayLabel = predRefSensorName ? `Predicted (Detrended - ${predRefSensorName})` : "Predicted (Detrended)";
                   } else if (value === "Combined") isHidden = !!hiddenLines["combined"];
                   else if (value === "Interpolated") isHidden = !!hiddenLines["interpolated"];
                   else if (value === "Sea Level Trend") isHidden = !!hiddenLines["trendline"];
@@ -8486,7 +8693,8 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                     />
                   );
               })}
-              <Line hide={hiddenLines.predictedLevel} type="monotone" dataKey="predictedLevel" stroke="#0a0a0a" strokeWidth={1.5} dot={renderLineDot('#0a0a0a', false)} name="Predicted" isAnimationActive={false} connectNulls={false} />
+              <Line hide={hiddenLines.predictedLevel} type="monotone" dataKey="predictedLevel" stroke="#0a0a0a" strokeWidth={1.5} dot={renderLineDot('#0a0a0a', false)} name="Predicted (Trend)" isAnimationActive={false} connectNulls={false} />
+              <Line hide={hiddenLines.predictedDetrended} type="monotone" dataKey="predictedDetrended" stroke="#ea580c" strokeWidth={1.5} strokeDasharray="4 3" dot={false} name="Predicted (Detrended)" isAnimationActive={false} connectNulls={false} />
               <Line hide={hiddenLines.trendline} type="monotone" dataKey="trendline" stroke="#ef4444" strokeWidth={2} strokeDasharray="5 5" dot={false} name="Sea Level Trend" isAnimationActive={false} connectNulls={false} />
               <Line hide={hiddenLines.interpolated} type="monotone" dataKey="interpolated" stroke="#800000" strokeWidth={2} dot={renderLineDot('#800000', false)} name="Interpolated" isAnimationActive={false} connectNulls={false} />
               <Line hide={hiddenLines.combined} type="monotone" dataKey="combined" stroke="#F5BF03" strokeWidth={2} dot={renderLineDot('#F5BF03', false)} name="Combined" isAnimationActive={false} connectNulls={false} />
