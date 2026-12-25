@@ -942,98 +942,152 @@ interface OnTheFlyPredictionModel {
   roughAmpsA: number[];
   roughAmpsB: number[];
   hasRoughHarm: boolean;
-  trendTimes: number[];
-  trendVals: number[];
-  trendFreqs: number[];
-  trendAmpsA: number[];
-  trendAmpsB: number[];
-  hasTrendHarm: boolean;
 }
 
-const buildSmoothedBaseline = (
-  samples: PrioritySegmentSample[],
-  subtractTideAt?: (timeMs: number) => number
-): { times: number[]; vals: number[] } => {
-  if (!samples.length) return { times: [], vals: [] };
-  const t0 = samples[0].timeMs;
-  const tEnd = samples[samples.length - 1].timeMs;
-  const spanHours = Math.max(1, (tEnd - t0) / 3600000);
-  const binHours = Math.max(1, Math.ceil(spanHours / 20000));
-  const binMs = binHours * 3600000;
-  const gapSplitMs = Math.max(72 * 3600000, binMs * 3);
-
-  const buckets: { timeMs: number; val: number }[] = [];
-  let curBin = -1;
-  let bSum = 0;
-  let bCnt = 0;
-  let bTimeSum = 0;
-
-  for (let i = 0; i < samples.length; i++) {
-    const s = samples[i];
-    const bIdx = Math.floor((s.timeMs - t0) / binMs);
-    const v = subtractTideAt ? (s.value - subtractTideAt(s.timeMs)) : s.value;
-    if (!Number.isFinite(v)) continue;
-    if (bIdx !== curBin) {
-      if (bCnt > 0) buckets.push({ timeMs: bTimeSum / bCnt, val: bSum / bCnt });
-      curBin = bIdx;
-      bSum = v;
-      bCnt = 1;
-      bTimeSum = s.timeMs;
-    } else {
-      bSum += v;
-      bCnt++;
-      bTimeSum += s.timeMs;
-    }
-  }
-  if (bCnt > 0) buckets.push({ timeMs: bTimeSum / bCnt, val: bSum / bCnt });
-  if (!buckets.length) return { times: [], vals: [] };
-
-  const halfWin = Math.max(1, Math.round(24 / binHours));
-  const times: number[] = [];
-  const vals: number[] = [];
-  let gStart = 0;
-
-  const flushGroup = (start: number, end: number) => {
-    const len = end - start;
-    if (len <= 0) return;
-    const prefix = new Float64Array(len + 1);
-    for (let i = 0; i < len; i++) prefix[i + 1] = prefix[i] + buckets[start + i].val;
-    for (let i = 0; i < len; i++) {
-      const lo = Math.max(0, i - halfWin);
-      const hi = Math.min(len - 1, i + halfWin);
-      times.push(buckets[start + i].timeMs);
-      vals.push((prefix[hi + 1] - prefix[lo]) / (hi - lo + 1));
-    }
-  };
-
-  for (let i = 1; i < buckets.length; i++) {
-    if (buckets[i].timeMs - buckets[i - 1].timeMs > gapSplitMs) {
-      flushGroup(gStart, i);
-      gStart = i;
-    }
-  }
-  flushGroup(gStart, buckets.length);
-  return { times, vals };
+const computeMedian = (arr: number[]): number => {
+  if (!arr.length) return 0;
+  const s = arr.slice().sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return (s.length & 1) ? s[m] : (s[m - 1] + s[m]) * 0.5;
 };
 
-const evalBaselineAt = (times: number[], vals: number[], timeMs: number, fallback: number): number => {
-  const n = times.length;
-  if (n === 0) return fallback;
-  if (timeMs <= times[0]) return vals[0];
-  if (timeMs >= times[n - 1]) return vals[n - 1];
-  let lo = 0;
-  let hi = n - 1;
-  while (hi - lo > 1) {
-    const mid = (lo + hi) >> 1;
-    if (times[mid] <= timeMs) lo = mid;
-    else hi = mid;
+const selectPredictionAnchor = (
+  samples: PrioritySegmentSample[]
+): { anchor: PrioritySegmentSample[]; didPrioritize: boolean } => {
+  if (samples.length <= 2) return { anchor: samples, didPrioritize: false };
+  const totalStartMs = samples[0].timeMs;
+  const totalEndMs = samples[samples.length - 1].timeMs;
+  const totalSpanHours = (totalEndMs - totalStartMs) / 3600000;
+
+  const diffs: number[] = [];
+  for (let i = 0; i < Math.min(samples.length - 1, 500); i++) {
+    const d = samples[i + 1].timeMs - samples[i].timeMs;
+    if (d > 0) diffs.push(d);
   }
-  const dt = times[hi] - times[lo];
-  if (dt <= 0) return vals[lo];
-  if (dt > 7 * 24 * 3600000) {
-    return (timeMs - times[lo]) <= (times[hi] - timeMs) ? vals[lo] : vals[hi];
+  diffs.sort((a, b) => a - b);
+  const medDtMs = diffs.length > 0 ? diffs[Math.floor(diffs.length / 2)] : 3600000;
+
+  // Priority 1: Trailing 1-year window with >= 80% completeness
+  const yearMs = 365 * 24 * 3600000;
+  if (totalSpanHours >= 365 * 24) {
+    const cutoffMs = totalEndMs - yearMs;
+    let startIdx = 0;
+    while (startIdx < samples.length && samples[startIdx].timeMs < cutoffMs) startIdx++;
+    const trailing = samples.slice(startIdx);
+    const expectedTrailing = Math.max(1, Math.round(yearMs / medDtMs) + 1);
+    if (trailing.length >= 12 && trailing.length / expectedTrailing >= 0.8) {
+      return { anchor: trailing, didPrioritize: trailing.length < samples.length };
+    }
   }
-  return vals[lo] + (vals[hi] - vals[lo]) * ((timeMs - times[lo]) / dt);
+
+  // Priority 2: Most recent substantial continuous high-completeness segment (never split at Jan 1)
+  const realGapMs = Math.max(72 * 3600000, Math.min(7 * 24 * 3600000, medDtMs * 24));
+  const segs: { seg: PrioritySegmentSample[]; durHours: number; completeness: number }[] = [];
+  let cur: PrioritySegmentSample[] = [samples[0]];
+  const pushSeg = (arr: PrioritySegmentSample[]) => {
+    const durHours = arr.length > 1 ? (arr[arr.length - 1].timeMs - arr[0].timeMs) / 3600000 : 0;
+    const expected = Math.max(1, Math.round((durHours * 3600000) / medDtMs) + 1);
+    segs.push({ seg: arr, durHours, completeness: Math.min(1, arr.length / expected) });
+  };
+  for (let i = 1; i < samples.length; i++) {
+    if (samples[i].timeMs - samples[i - 1].timeMs > realGapMs) {
+      pushSeg(cur);
+      cur = [samples[i]];
+    } else {
+      cur.push(samples[i]);
+    }
+  }
+  pushSeg(cur);
+  if (segs.length <= 1) return { anchor: samples, didPrioritize: false };
+
+  const eligible = segs.filter(s => s.durHours >= 14 * 24 && s.seg.length >= 12);
+  let chosen = segs[0];
+  if (eligible.length > 0) {
+    let maxDur = 0;
+    for (let i = 0; i < eligible.length; i++) {
+      if (eligible[i].durHours > maxDur) maxDur = eligible[i].durHours;
+    }
+    const substantialThreshold = Math.max(14 * 24, Math.min(180 * 24, maxDur * 0.5));
+    const substantial = eligible.filter(s => s.durHours >= substantialThreshold);
+    const highComp = substantial.filter(s => s.completeness >= 0.8);
+    const midComp = substantial.filter(s => s.completeness >= 0.6);
+    const pool = highComp.length > 0 ? highComp : (midComp.length > 0 ? midComp : (substantial.length > 0 ? substantial : eligible));
+    chosen = pool[pool.length - 1];
+  } else {
+    for (let i = 1; i < segs.length; i++) {
+      if (segs[i].durHours > chosen.durHours) chosen = segs[i];
+    }
+  }
+  return { anchor: chosen.seg, didPrioritize: chosen.seg.length < samples.length };
+};
+
+const fitRobustLinearTrend = (
+  anchor: PrioritySegmentSample[],
+  baseTimeRef: number,
+  midH: number
+): { intercept: number; slope: number } => {
+  if (anchor.length < 2) {
+    return { intercept: anchor[0]?.value ?? 0, slope: 0 };
+  }
+  // Group into daily medians so tidal oscillations and short spikes don't distort the linear slope
+  const dayMs = 24 * 3600000;
+  const bins: { x: number; y: number }[] = [];
+  let curDay = Math.floor(anchor[0].timeMs / dayMs);
+  let dVals: number[] = [];
+  let dTimeSum = 0;
+  const flush = () => {
+    if (!dVals.length) return;
+    bins.push({ x: (dTimeSum / dVals.length - baseTimeRef) / 3600000 - midH, y: computeMedian(dVals) });
+    dVals = [];
+    dTimeSum = 0;
+  };
+  for (let i = 0; i < anchor.length; i++) {
+    const s = anchor[i];
+    const dayIdx = Math.floor(s.timeMs / dayMs);
+    if (dayIdx !== curDay) {
+      flush();
+      curDay = dayIdx;
+    }
+    dVals.push(s.value);
+    dTimeSum += s.timeMs;
+  }
+  flush();
+
+  const pts = bins.length >= 4
+    ? bins
+    : anchor.map(s => ({ x: (s.timeMs - baseTimeRef) / 3600000 - midH, y: s.value }));
+  const m = pts.length;
+  const weights = new Float64Array(m).fill(1);
+  let intercept = computeMedian(pts.map(p => p.y));
+  let slope = 0;
+
+  for (let iter = 0; iter < 3; iter++) {
+    let sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (let i = 0; i < m; i++) {
+      const w = weights[i];
+      const px = pts[i].x;
+      const py = pts[i].y;
+      sw += w;
+      sx += w * px;
+      sy += w * py;
+      sxx += w * px * px;
+      sxy += w * px * py;
+    }
+    const denom = sw * sxx - sx * sx;
+    if (sw <= 0 || Math.abs(denom) < 1e-12) break;
+    slope = (sw * sxy - sx * sy) / denom;
+    intercept = (sy - slope * sx) / sw;
+
+    const res = new Array<number>(m);
+    for (let i = 0; i < m; i++) res[i] = pts[i].y - (intercept + slope * pts[i].x);
+    const medRes = computeMedian(res);
+    const mad = computeMedian(res.map(r => Math.abs(r - medRes)));
+    const sigma = Math.max(0.05, 1.4826 * mad);
+    for (let i = 0; i < m; i++) {
+      weights[i] = Math.abs(res[i] - medRes) > 2.5 * sigma ? 0.02 : 1;
+    }
+  }
+  return { intercept, slope };
 };
 
 const fitOnTheFlyPredictionModel = (
@@ -1059,11 +1113,7 @@ const fitOnTheFlyPredictionModel = (
       v = r.allSamples?.[sourceSensor];
     }
     if (typeof v === 'number' && Number.isFinite(v)) {
-      samples.push({
-        index: i,
-        timeMs: r.timestamp.getTime(),
-        value: v
-      });
+      samples.push({ index: i, timeMs: r.timestamp.getTime(), value: v });
     }
   }
 
@@ -1071,38 +1121,29 @@ const fitOnTheFlyPredictionModel = (
 
   const yearRef = records[0]?.timestamp?.getUTCFullYear() || new Date().getUTCFullYear();
   const baseTimeRef = Date.UTC(yearRef, 0, 1, 0, 0, 0);
-  const priority = selectPriorityContinuousData(samples);
-  const activeSamples = priority.didPrioritize ? priority.samples : samples;
-  const totalSpanHours = (samples[samples.length - 1].timeMs - samples[0].timeMs) / 3600000;
-  const predDurationHours = priority.didPrioritize && priority.durationHours > 0 ? priority.durationHours : totalSpanHours;
-  const predIsInsufficient = predDurationHours < 14 * 24;
-  const predBaseMean = priority.mean;
-  const predStartH = (priority.startMs - baseTimeRef) / 3600000;
-  const predEndH = (priority.endMs - baseTimeRef) / 3600000;
+  const { anchor: activeSamples, didPrioritize } = selectPredictionAnchor(samples);
+  const predStartH = (activeSamples[0].timeMs - baseTimeRef) / 3600000;
+  const predEndH = (activeSamples[activeSamples.length - 1].timeMs - baseTimeRef) / 3600000;
   const predMidH = (predStartH + predEndH) / 2;
+  const predDurationHours = Math.max(0, predEndH - predStartH);
+  const predIsInsufficient = predDurationHours < 14 * 24;
 
+  let anchorMean = 0;
+  for (let i = 0; i < activeSamples.length; i++) anchorMean += activeSamples[i].value;
+  anchorMean /= activeSamples.length;
+
+  let trendIntercept = anchorMean;
   let predSlope = 0;
-  if (!predIsInsufficient && activeSamples.length > 1) {
-    let sX = 0, sY = 0, sXY = 0, sX2 = 0;
-    const pLen = activeSamples.length;
-    for (let i = 0; i < pLen; i++) {
-      const s = activeSamples[i];
-      const tH = (s.timeMs - baseTimeRef) / 3600000;
-      const dH = tH - predMidH;
-      sX += dH;
-      sY += s.value;
-      sXY += dH * s.value;
-      sX2 += dH * dH;
-    }
-    const pDenom = pLen * sX2 - sX * sX;
-    predSlope = pDenom !== 0 ? (pLen * sXY - sX * sY) / pDenom : 0;
-  }
-
-  let roughZ0 = predBaseMean;
+  let roughZ0 = anchorMean;
   let roughCompsToFit: string[] = [];
   let roughSolution: number[] = [];
 
   if (!predIsInsufficient && activeSamples.length >= 12) {
+    const robust = fitRobustLinearTrend(activeSamples, baseTimeRef, predMidH);
+    trendIntercept = robust.intercept;
+    predSlope = robust.slope;
+    roughZ0 = trendIntercept;
+
     const rayleighCriterionFreqRough = 1.0 / Math.max(1, predDurationHours);
     const priorityListRough = ['M2', 'S2', 'K1', 'O1', 'N2', 'K2', 'P1', 'M4', 'MS4', 'Q1', 'J1', '2N2', 'MU2', 'NU2', 'L2', 'T2', 'S4', 'M6', 'S6', 'MN4', 'MSf', 'Mf', 'Mm', 'Ssa', 'Sa', 'E2', 'La2', 'M3', 'M8', 'MKS2', 'MSqm', 'Mtm', 'N4', 'R2', 'S1'];
     const allHarms = Object.keys(HARMONIC_FREQS);
@@ -1114,105 +1155,39 @@ const fitOnTheFlyPredictionModel = (
     for (let cIdx = 0; cIdx < priorityListRough.length; cIdx++) {
       const c = priorityListRough[cIdx];
       if (!HARMONIC_FREQS[c]) continue;
-      let canAdd = true;
-      for (let i = 0; i < autoComps.length; i++) {
-        if (Math.abs(HARMONIC_FREQS[c].f - HARMONIC_FREQS[autoComps[i]].f) < rayleighCriterionFreqRough) {
-          canAdd = false;
-          break;
-        }
+      if (!autoComps.some(ex => Math.abs(HARMONIC_FREQS[c].f - HARMONIC_FREQS[ex].f) < rayleighCriterionFreqRough)) {
+        autoComps.push(c);
       }
-      if (canAdd) autoComps.push(c);
     }
 
     const maxRoughComps = Math.max(1, Math.floor((activeSamples.length - 3) / 4));
     roughCompsToFit = autoComps.filter(c => HARMONIC_FREQS[c] !== undefined).slice(0, maxRoughComps);
 
+    // Filter extreme transient spikes relative to the robust trend line before harmonic OLS
     const roughStep = activeSamples.length > 12000 ? Math.ceil(activeSamples.length / 12000) : 1;
-    const t_hours_rough: number[] = [];
-    const y_raw_detrended: number[] = [];
+    const rawT: number[] = [];
+    const rawRes: number[] = [];
     for (let i = 0; i < activeSamples.length; i += roughStep) {
       const s = activeSamples[i];
       const tH = (s.timeMs - baseTimeRef) / 3600000;
-      t_hours_rough.push(tH);
-      const dH = tH - predMidH;
-      y_raw_detrended.push(s.value - predSlope * dH);
+      rawT.push(tH);
+      rawRes.push(s.value - (trendIntercept + predSlope * (tH - predMidH)));
     }
-
-    roughSolution = solveLeastSquares(t_hours_rough, y_raw_detrended, roughCompsToFit);
-    if (Number.isFinite(roughSolution[0])) {
-      roughZ0 = roughSolution[0];
-    }
-  }
-
-  // Trend-following model: smooth baseline across all gap-free segments (never split at Jan 1) + tidal harmonics (f >= 0.02 cph)
-  const diffsT: number[] = [];
-  for (let i = 0; i < Math.min(samples.length - 1, 500); i++) {
-    const d = samples[i + 1].timeMs - samples[i].timeMs;
-    if (d > 0) diffsT.push(d);
-  }
-  diffsT.sort((a, b) => a - b);
-  const medDtMs = diffsT.length > 0 ? diffsT[Math.floor(diffsT.length / 2)] : 3600000;
-  const realGapMs = Math.max(72 * 3600000, Math.min(7 * 24 * 3600000, medDtMs * 24));
-  let longestSeg: PrioritySegmentSample[] = [samples[0]];
-  let curSeg: PrioritySegmentSample[] = [samples[0]];
-  for (let i = 1; i < samples.length; i++) {
-    if (samples[i].timeMs - samples[i - 1].timeMs > realGapMs) {
-      if (curSeg.length > longestSeg.length) longestSeg = curSeg;
-      curSeg = [samples[i]];
-    } else {
-      curSeg.push(samples[i]);
-    }
-  }
-  if (curSeg.length > longestSeg.length) longestSeg = curSeg;
-
-  const initialBase = buildSmoothedBaseline(samples);
-  let trendTimes = initialBase.times;
-  let trendVals = initialBase.vals;
-  let trendFreqs: number[] = [];
-  let trendAmpsA: number[] = [];
-  let trendAmpsB: number[] = [];
-  const longestSpanHours = longestSeg.length > 1
-    ? (longestSeg[longestSeg.length - 1].timeMs - longestSeg[0].timeMs) / 3600000
-    : 0;
-
-  if (longestSpanHours >= 14 * 24 && longestSeg.length >= 12) {
-    const rayleighT = 1.0 / Math.max(1, longestSpanHours);
-    const tidePriority = ['M2', 'S2', 'K1', 'O1', 'N2', 'K2', 'P1', 'M4', 'MS4', 'Q1', 'J1', '2N2', 'MU2', 'NU2', 'L2', 'T2', 'S4', 'M6', 'S6', 'MN4', 'E2', 'La2', 'M3', 'M8', 'MKS2', 'N4', 'R2', 'S1'];
-    const trendComps: string[] = [];
-    for (let i = 0; i < tidePriority.length; i++) {
-      const c = tidePriority[i];
-      if (!HARMONIC_FREQS[c] || HARMONIC_FREQS[c].f < 0.02) continue;
-      if (!trendComps.some(ex => Math.abs(HARMONIC_FREQS[c].f - HARMONIC_FREQS[ex].f) < rayleighT)) {
-        trendComps.push(c);
+    const medR = computeMedian(rawRes);
+    const madR = computeMedian(rawRes.map(v => Math.abs(v - medR)));
+    const spikeLimit = 4.5 * Math.max(0.15, 1.4826 * madR);
+    const t_hours_rough: number[] = [];
+    const y_raw_detrended: number[] = [];
+    for (let i = 0; i < rawRes.length; i++) {
+      if (Math.abs(rawRes[i] - medR) <= spikeLimit) {
+        t_hours_rough.push(rawT[i]);
+        y_raw_detrended.push(rawRes[i]);
       }
     }
-    const maxTrendComps = Math.max(1, Math.floor((longestSeg.length - 3) / 4));
-    const fittedTrendComps = trendComps.slice(0, maxTrendComps);
-    const stepT = longestSeg.length > 12000 ? Math.ceil(longestSeg.length / 12000) : 1;
-    const tHList: number[] = [];
-    const yResList: number[] = [];
-    for (let i = 0; i < longestSeg.length; i += stepT) {
-      const s = longestSeg[i];
-      tHList.push((s.timeMs - baseTimeRef) / 3600000);
-      yResList.push(s.value - evalBaselineAt(initialBase.times, initialBase.vals, s.timeMs, predBaseMean));
-    }
-    const trendSol = solveLeastSquares(tHList, yResList, fittedTrendComps);
-    if (trendSol.length > 1 && fittedTrendComps.length > 0) {
-      trendFreqs = fittedTrendComps.map(comp => 2 * Math.PI * (HARMONIC_FREQS[comp]?.f || 0));
-      trendAmpsA = fittedTrendComps.map((_, i) => trendSol[1 + 2 * i] || 0);
-      trendAmpsB = fittedTrendComps.map((_, i) => trendSol[1 + 2 * i + 1] || 0);
-      const refinedBase = buildSmoothedBaseline(samples, (tMs) => {
-        const tH = (tMs - baseTimeRef) / 3600000;
-        let tv = 0;
-        for (let i = 0; i < trendFreqs.length; i++) {
-          const arg = trendFreqs[i] * tH;
-          tv += trendAmpsA[i] * Math.cos(arg) + trendAmpsB[i] * Math.sin(arg);
-        }
-        return tv;
-      });
-      if (refinedBase.times.length > 0) {
-        trendTimes = refinedBase.times;
-        trendVals = refinedBase.vals;
+    if (t_hours_rough.length >= 12) {
+      roughSolution = solveLeastSquares(t_hours_rough, y_raw_detrended, roughCompsToFit);
+      if (Number.isFinite(roughSolution[0])) {
+        roughZ0 = trendIntercept + roughSolution[0];
       }
     }
   }
@@ -1226,17 +1201,11 @@ const fitOnTheFlyPredictionModel = (
     predEndH,
     predMidH,
     baseTimeRef,
-    didPrioritize: priority.didPrioritize,
+    didPrioritize,
     roughFreqs: roughCompsToFit.map(comp => 2 * Math.PI * (HARMONIC_FREQS[comp]?.f || 0)),
     roughAmpsA: roughCompsToFit.map((_, i) => roughSolution[1 + 2 * i] || 0),
     roughAmpsB: roughCompsToFit.map((_, i) => roughSolution[1 + 2 * i + 1] || 0),
-    hasRoughHarm,
-    trendTimes,
-    trendVals,
-    trendFreqs,
-    trendAmpsA,
-    trendAmpsB,
-    hasTrendHarm: trendFreqs.length > 0
+    hasRoughHarm
   };
 };
 
@@ -1246,21 +1215,14 @@ const evaluatePredictionAt = (
   mode: 'trend' | 'detrended' = 'trend'
 ): number => {
   const tHour = (timeMs - model.baseTimeRef) / 3600000;
-  if (mode === 'detrended') {
-    let val = model.roughZ0;
-    if (model.hasRoughHarm) {
-      for (let i = 0; i < model.roughFreqs.length; i++) {
-        const arg = model.roughFreqs[i] * tHour;
-        val += model.roughAmpsA[i] * Math.cos(arg) + model.roughAmpsB[i] * Math.sin(arg);
-      }
-    }
-    return val;
-  }
-  let val = evalBaselineAt(model.trendTimes, model.trendVals, timeMs, model.roughZ0);
-  if (model.hasTrendHarm) {
-    for (let i = 0; i < model.trendFreqs.length; i++) {
-      const arg = model.trendFreqs[i] * tHour;
-      val += model.trendAmpsA[i] * Math.cos(arg) + model.trendAmpsB[i] * Math.sin(arg);
+  // Backcast & forecast freely across the entire loaded time span when mode === 'trend'
+  let val = mode === 'detrended'
+    ? model.roughZ0
+    : (model.roughZ0 + model.predSlope * (tHour - model.predMidH));
+  if (model.hasRoughHarm) {
+    for (let i = 0; i < model.roughFreqs.length; i++) {
+      const arg = model.roughFreqs[i] * tHour;
+      val += model.roughAmpsA[i] * Math.cos(arg) + model.roughAmpsB[i] * Math.sin(arg);
     }
   }
   return val;
@@ -8693,8 +8655,8 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                     />
                   );
               })}
-              <Line hide={hiddenLines.predictedLevel} type="monotone" dataKey="predictedLevel" stroke="#0a0a0a" strokeWidth={1.5} dot={renderLineDot('#0a0a0a', false)} name="Predicted (Trend)" isAnimationActive={false} connectNulls={false} />
-              <Line hide={hiddenLines.predictedDetrended} type="monotone" dataKey="predictedDetrended" stroke="#ea580c" strokeWidth={1.5} strokeDasharray="4 3" dot={false} name="Predicted (Detrended)" isAnimationActive={false} connectNulls={false} />
+              <Line hide={hiddenLines.predictedLevel} type="monotone" dataKey="predictedLevel" stroke="#0a0a0a" strokeWidth={1.5} dot={renderLineDot('#0a0a0a', false)} name="Predicted (Trend)" isAnimationActive={false} connectNulls={true} />
+              <Line hide={hiddenLines.predictedDetrended} type="monotone" dataKey="predictedDetrended" stroke="#ea580c" strokeWidth={1.5} strokeDasharray="4 3" dot={false} name="Predicted (Detrended)" isAnimationActive={false} connectNulls={true} />
               <Line hide={hiddenLines.trendline} type="monotone" dataKey="trendline" stroke="#ef4444" strokeWidth={2} strokeDasharray="5 5" dot={false} name="Sea Level Trend" isAnimationActive={false} connectNulls={false} />
               <Line hide={hiddenLines.interpolated} type="monotone" dataKey="interpolated" stroke="#800000" strokeWidth={2} dot={renderLineDot('#800000', false)} name="Interpolated" isAnimationActive={false} connectNulls={false} />
               <Line hide={hiddenLines.combined} type="monotone" dataKey="combined" stroke="#F5BF03" strokeWidth={2} dot={renderLineDot('#F5BF03', false)} name="Combined" isAnimationActive={false} connectNulls={false} />
