@@ -72,6 +72,13 @@ import {
   CombinationModal,
   StatCard
 } from './AnalysisSubViews';
+import {
+  InterpolationModal,
+  InterpolationSettings,
+  DEFAULT_INTERPOLATION_SETTINGS,
+  interpolateGapValues,
+  getInterpolationMethodLabel
+} from './InterpolationModal';
 
 import { 
   ComposedChart,
@@ -1393,10 +1400,10 @@ export default function App() {
   const [showCombinationModal, setShowCombinationModal] = useState(false);
 
   // Interpolation State
-  const [interpolationSettings, setInterpolationSettings] = useState({
-    enabled: false,
-    maxGapMinutes: 360
-  });
+  const [showInterpolationModal, setShowInterpolationModal] = useState(false);
+  const [interpolationSettings, setInterpolationSettings] = useState<InterpolationSettings>(
+    DEFAULT_INTERPOLATION_SETTINGS
+  );
   
   // Prediction State
   const [useTrendInPrediction, setUseTrendInPrediction] = useState(false);
@@ -1468,7 +1475,7 @@ export default function App() {
 
   // --- CORE ANALYTICS ENGINE (Client-side) ---
 
-  const doInterpolation = (settings: typeof interpolationSettings, recordsToInterpolate: any[]) => {
+  const doInterpolation = (settings: InterpolationSettings, recordsToInterpolate: any[]) => {
       const updated = recordsToInterpolate.map(r => ({ ...r }));
       if (!settings.enabled) {
           for (let i = 0; i < updated.length; i++) {
@@ -1478,6 +1485,15 @@ export default function App() {
       }
 
       if (updated.length === 0) return updated;
+
+      // Checklist unchecked: mirror Combination result directly
+      if (settings.applyInterpolation === false) {
+          for (let i = 0; i < updated.length; i++) {
+              const combVal = updated[i].combined;
+              updated[i].interpolated = (typeof combVal === 'number' && Number.isFinite(combVal)) ? combVal : NaN;
+          }
+          return updated;
+      }
 
       // Determine median sample step in ms so uneven initial timestamps don't distort gap durations
       let stepMs = 60000;
@@ -1495,6 +1511,27 @@ export default function App() {
       }
       const stepMins = stepMs / 60000;
       const baseTimeMs = updated[0].timestamp.getTime();
+      const method = settings.method || 'natural_cubic_spline';
+      const maxGapMinutes = typeof settings.maxGapMinutes === 'number' ? settings.maxGapMinutes : 360;
+      const targetIntervalMins = (typeof settings.intervalMinutes === 'number' && settings.intervalMinutes > 0)
+          ? settings.intervalMinutes
+          : 0;
+      const useCustomGrid = targetIntervalMins > 0 && targetIntervalMins > stepMins * 1.25;
+      const targetStepMs = targetIntervalMins * 60000;
+
+      // Lazily fit harmonic model only when method === 'harmonic' and a fillable gap is encountered
+      let harmonicModel: OnTheFlyPredictionModel | null | undefined = undefined;
+      const getHarmonicEval = () => {
+          if (harmonicModel === undefined) {
+              const modelSensor = predictionSourceSensor || selectedSensor || availableSensors[0] || '';
+              harmonicModel = modelSensor
+                  ? fitOnTheFlyPredictionModel(updated, validCache, modelSensor, selectedSensor)
+                  : null;
+          }
+          if (!harmonicModel) return undefined;
+          const activeModel = harmonicModel;
+          return (xMin: number) => evaluatePredictionAt(activeModel, baseTimeMs + xMin * 60000, 'detrended');
+      };
 
       const interpolatedStream = new Array(updated.length);
       for (let i = 0; i < updated.length; i++) {
@@ -1531,13 +1568,14 @@ export default function App() {
 
           const prevVal = startGap > 0 ? interpolatedStream[startGap - 1] : NaN;
           const nextVal = endGap < updated.length ? interpolatedStream[endGap] : NaN;
-          const withinGapLimit = !isCompressedGap && (settings.maxGapMinutes <= 0 || gapDurationMins <= settings.maxGapMinutes);
+          const withinGapLimit = !isCompressedGap && (maxGapMinutes <= 0 || gapDurationMins <= maxGapMinutes);
 
           if (Number.isFinite(prevVal) && Number.isFinite(nextVal) && withinGapLimit) {
+              const ctxCount = (method === 'linear' || method === 'nearest' || method === 'harmonic') ? 1 : 6;
               const xPoints: number[] = [];
               const yPoints: number[] = [];
               let ptsBefore = 0;
-              for (let k = startGap - 1; k >= 0 && ptsBefore < 3; k--) {
+              for (let k = startGap - 1; k >= 0 && ptsBefore < ctxCount; k--) {
                   if (typeof interpolatedStream[k] === 'number' && Number.isFinite(interpolatedStream[k])) {
                       xPoints.unshift((updated[k].timestamp.getTime() - baseTimeMs) / 60000);
                       yPoints.unshift(interpolatedStream[k]);
@@ -1545,7 +1583,7 @@ export default function App() {
                   } else break;
               }
               let ptsAfter = 0;
-              for (let k = endGap; k < updated.length && ptsAfter < 3; k++) {
+              for (let k = endGap; k < updated.length && ptsAfter < ctxCount; k++) {
                   if (typeof interpolatedStream[k] === 'number' && Number.isFinite(interpolatedStream[k])) {
                       xPoints.push((updated[k].timestamp.getTime() - baseTimeMs) / 60000);
                       yPoints.push(interpolatedStream[k]);
@@ -1553,23 +1591,50 @@ export default function App() {
                   } else break;
               }
 
+              const evalIndices: number[] = [];
               const xi: number[] = [];
-              for (let j = startGap; j < endGap; j++) {
-                  xi.push((updated[j].timestamp.getTime() - baseTimeMs) / 60000);
+              if (useCustomGrid) {
+                  const prevTimeMs = updated[startGap - 1].timestamp.getTime();
+                  const nextTimeMs = updated[endGap].timestamp.getTime();
+                  const tolMs = Math.min(stepMs * 0.6, targetStepMs * 0.4);
+                  let nextGridMs = prevTimeMs + targetStepMs;
+                  for (let j = startGap; j < endGap; j++) {
+                      const tMs = updated[j].timestamp.getTime();
+                      while (nextGridMs < tMs - tolMs) {
+                          nextGridMs += targetStepMs;
+                      }
+                      if (nextGridMs < nextTimeMs - tolMs && Math.abs(tMs - nextGridMs) <= tolMs) {
+                          evalIndices.push(j);
+                          xi.push((tMs - baseTimeMs) / 60000);
+                          nextGridMs += targetStepMs;
+                      } else {
+                          updated[j].interpolated = NaN;
+                      }
+                  }
+              } else {
+                  for (let j = startGap; j < endGap; j++) {
+                      evalIndices.push(j);
+                      xi.push((updated[j].timestamp.getTime() - baseTimeMs) / 60000);
+                  }
               }
 
-              const yi = solveCubicSpline(xPoints, yPoints, xi);
-              const minBound = Math.min(...yPoints);
-              const maxBound = Math.max(...yPoints);
+              const harmonicEval = method === 'harmonic' ? getHarmonicEval() : undefined;
+              const yi = interpolateGapValues(method, xPoints, yPoints, xi, harmonicEval);
+              const needsClamp = method === 'natural_cubic_spline' || method === 'akima';
+              const minBound = needsClamp ? Math.min(...yPoints) : -Infinity;
+              const maxBound = needsClamp ? Math.max(...yPoints) : Infinity;
 
-              for (let j = startGap; j < endGap; j++) {
-                  let interp = yi[j - startGap];
+              for (let idx = 0; idx < evalIndices.length; idx++) {
+                  const j = evalIndices[idx];
+                  let interp = yi[idx];
                   if (typeof interp !== 'number' || !Number.isFinite(interp)) {
                       updated[j].interpolated = NaN;
                       continue;
                   }
-                  if (interp < minBound - 0.5) interp = minBound - 0.5;
-                  if (interp > maxBound + 0.5) interp = maxBound + 0.5;
+                  if (needsClamp) {
+                      if (interp < minBound - 0.5) interp = minBound - 0.5;
+                      if (interp > maxBound + 0.5) interp = maxBound + 0.5;
+                  }
 
                   interpolatedStream[j] = parseFloat(interp.toFixed(3));
                   updated[j].interpolated = interpolatedStream[j];
@@ -3082,8 +3147,11 @@ export default function App() {
       setRecords(finalRecords);
   };
 
-  const runInterpolation = (settings: typeof interpolationSettings) => {
+  const runInterpolation = (settings: InterpolationSettings) => {
       setInterpolationSettings(settings);
+      if (settings.enabled) {
+          setDashboardViewState(prev => (prev.hiddenLines?.interpolated ? { ...prev, hiddenLines: { ...prev.hiddenLines, interpolated: false } } : prev));
+      }
       if (!records.length) return;
       
       const updatedRecords = doInterpolation(settings, records);
@@ -3740,7 +3808,7 @@ export default function App() {
         logContent += `    - Sensor Referensi: ${combinationSettings.referenceSensor}\n`;
         logContent += `    - Sensor Sumber   : ${combinationSettings.sourceSensors.join(', ')}\n`;
     }
-    logContent += `11. Interpolasi Gaps: ${interpolationSettings.enabled ? 'Aktif' : 'Tidak Aktif'} (Maks Gap: ${interpolationSettings.maxGapMinutes} menit)\n\n`;
+    logContent += `11. Interpolasi Gaps: ${interpolationSettings.enabled ? (interpolationSettings.applyInterpolation === false ? 'Aktif (Disamakan dengan Combination)' : `Aktif (Metode: ${getInterpolationMethodLabel(interpolationSettings.method)}, Interval: ${interpolationSettings.intervalMinutes > 0 ? `${interpolationSettings.intervalMinutes} menit` : 'Otomatis'}, Maks Gap: ${interpolationSettings.maxGapMinutes > 0 ? `${interpolationSettings.maxGapMinutes} menit` : 'Semua Gap'})`) : 'Tidak Aktif'}\n\n`;
     
     const outlierCount = records.filter(r => r.isOutlier).length;
     const validCount = records.length - outlierCount;
@@ -4500,6 +4568,7 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                     setShowCombinationModal={setShowCombinationModal}
                     interpolationSettings={interpolationSettings}
                     setInterpolationSettings={setInterpolationSettings}
+                    setShowInterpolationModal={setShowInterpolationModal}
                     runInterpolation={runInterpolation}
                     viewState={dashboardViewState}
                     setViewState={setDashboardViewState}
@@ -4512,7 +4581,7 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                         setSensorTimeOffsets({});
                         setModifiers([]);
                         setCombinationSettings({ enabled: false, referenceSensor: '', sourceSensors: [] });
-                        setInterpolationSettings({ enabled: false, maxGapMinutes: 360 });
+                        setInterpolationSettings(DEFAULT_INTERPOLATION_SETTINGS);
                         setValidCache({});
                         setIsFullAnalysisRun(false);
                         setSensorPembersihanActive({});
@@ -4520,7 +4589,7 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                         setPredictionSourceSensor(selectedSensor || availableSensors[0] || '');
                         
                         // Still run raw analysis without any offsets to recompute raw
-                        runAnalysis(rawData, selectedSensor, 0, 0, [], isDeTiding, { enabled: false, referenceSensor: '', sourceSensors: [] }, { enabled: false, maxGapMinutes: 360 }, false, undefined, harmonicMethod, false, false, harmonicDataSelection, undefined, excludeGeneralOutlier, undefined, {}, {});
+                        runAnalysis(rawData, selectedSensor, 0, 0, [], isDeTiding, { enabled: false, referenceSensor: '', sourceSensors: [] }, DEFAULT_INTERPOLATION_SETTINGS, false, undefined, harmonicMethod, false, false, harmonicDataSelection, undefined, excludeGeneralOutlier, undefined, {}, {});
                     }}
                 />
             )}
@@ -4533,6 +4602,29 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                     onApply={(settings: any) => {
                         setShowCombinationModal(false);
                         runCombination(settings);
+                    }}
+                />
+            )}
+            {showInterpolationModal && (
+                <InterpolationModal
+                    currentSettings={interpolationSettings}
+                    detectedIntervalMinutes={(() => {
+                        if (records.length < 2) return 0;
+                        const diffs: number[] = [];
+                        const limit = Math.min(records.length - 1, 200);
+                        for (let idx = 0; idx < limit; idx++) {
+                            const d = records[idx + 1].timestamp.getTime() - records[idx].timestamp.getTime();
+                            if (d > 0) diffs.push(d);
+                        }
+                        if (!diffs.length) return 0;
+                        diffs.sort((a, b) => a - b);
+                        return diffs[Math.floor(diffs.length / 2)] / 60000;
+                    })()}
+                    combinationEnabled={!!combinationSettings?.enabled}
+                    onCancel={() => setShowInterpolationModal(false)}
+                    onApply={(settings: InterpolationSettings) => {
+                        setShowInterpolationModal(false);
+                        runInterpolation(settings);
                     }}
                 />
             )}
@@ -5109,7 +5201,7 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
 
 // --- SUB-VIEWS ---
 
-function DashboardView({ records, z0, trend, datums, harmonicResults, predictions, useTrendInPrediction, title, stationId, sessionDbCreds, fetchedSqlQuery, availableSensors, selectedSensor, setSelectedSensor, onSelectSensor, onNavigateToValidate, onNavigateToConnect, rawData, validCache, runAnalysis, setRecords, visibleSensors, setVisibleSensors, modifiers, setModifiers, verticalOffset, setVerticalOffset, timeOffset, setTimeOffset, sensorVerticalOffsets, setSensorVerticalOffsets, sensorTimeOffsets, setSensorTimeOffsets, sensorPembersihanActive, sensorFilterActive, predictionSourceSensor, setPredictionSourceSensor, harmonicMethod, onReset, isDeTiding, setIsDeTiding, combinationSettings, setCombinationSettings, setShowCombinationModal, interpolationSettings, setInterpolationSettings, runInterpolation, viewState, setViewState, externalWarning, clearExternalWarning }: any) {
+function DashboardView({ records, z0, trend, datums, harmonicResults, predictions, useTrendInPrediction, title, stationId, sessionDbCreds, fetchedSqlQuery, availableSensors, selectedSensor, setSelectedSensor, onSelectSensor, onNavigateToValidate, onNavigateToConnect, rawData, validCache, runAnalysis, setRecords, visibleSensors, setVisibleSensors, modifiers, setModifiers, verticalOffset, setVerticalOffset, timeOffset, setTimeOffset, sensorVerticalOffsets, setSensorVerticalOffsets, sensorTimeOffsets, setSensorTimeOffsets, sensorPembersihanActive, sensorFilterActive, predictionSourceSensor, setPredictionSourceSensor, harmonicMethod, onReset, isDeTiding, setIsDeTiding, combinationSettings, setCombinationSettings, setShowCombinationModal, interpolationSettings, setInterpolationSettings, setShowInterpolationModal, runInterpolation, viewState, setViewState, externalWarning, clearExternalWarning }: any) {
   const {
     isControlsOpen,
     hiddenLines,
@@ -7687,9 +7779,9 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                 </div>
              </div>
 
-             {/* Trend Analysis Settings */}
+             {/* Combination & Interpolation Settings */}
              <div className="space-y-1.5 pt-3 border-t border-slate-100">
-                <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-1">Trend & Sync Analysis</label>
+                <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-1">Combination &amp; Interpolation</label>
                 
                 <button 
                     onClick={() => setShowCombinationModal(true)}
@@ -7704,53 +7796,12 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                     </div>
                 </button>
 
-                <div className="flex flex-col gap-2 mt-2">
-                    <button 
-                        onClick={() => {
-                            const newVal = { ...interpolationSettings, enabled: true };
-                            setInterpolationSettings(newVal);
-                            runInterpolation(newVal);
-                        }}
-                        className="w-full py-2 bg-rose-600 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-2 hover:bg-rose-700 transition-colors shadow-sm"
-                    >
-                        Hitung Interpolasi
-                    </button>
-                    <div className="p-2 bg-rose-50/70 border border-rose-200/80 rounded-lg space-y-1.5">
-                        <div className="flex items-center justify-between text-[10px]">
-                            <span className="font-bold text-rose-900">Maks Gap Interpolasi:</span>
-                            <span className="font-mono font-bold text-rose-700">
-                              {interpolationSettings.maxGapMinutes <= 0 ? 'Semua Gap' : `${interpolationSettings.maxGapMinutes} mnt`}
-                            </span>
-                        </div>
-                        <div className="grid grid-cols-4 gap-1">
-                            {[
-                              { val: 60, label: '1j' },
-                              { val: 360, label: '6j' },
-                              { val: 1440, label: '24j' },
-                              { val: 0, label: 'Semua' }
-                            ].map(opt => (
-                              <button
-                                key={opt.val}
-                                type="button"
-                                onClick={() => {
-                                  const next = { ...interpolationSettings, maxGapMinutes: opt.val };
-                                  setInterpolationSettings(next);
-                                  if (next.enabled) {
-                                    runInterpolation(next);
-                                  }
-                                }}
-                                className={`py-1 rounded text-[10px] font-bold transition-colors ${
-                                  interpolationSettings.maxGapMinutes === opt.val
-                                    ? 'bg-rose-600 text-white'
-                                    : 'bg-white text-rose-800 border border-rose-200 hover:bg-rose-100'
-                                }`}
-                              >
-                                {opt.label}
-                              </button>
-                            ))}
-                        </div>
-                    </div>
-                </div>
+                <button 
+                    onClick={() => setShowInterpolationModal(true)}
+                    className="w-full py-2 mt-2 bg-rose-600 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-2 hover:bg-rose-700 transition-colors shadow-sm"
+                >
+                    Hitung Interpolasi
+                </button>
              </div>
 
              {/* Multi-sensor toggles & selection */}
@@ -8169,9 +8220,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
               <button 
                 className="w-full text-left px-4 py-2 font-semibold text-slate-700 hover:bg-rose-100 hover:text-rose-600 transition-colors flex items-center gap-2"
                 onClick={() => {
-                  const newVal = { ...interpolationSettings, enabled: true };
-                  setInterpolationSettings(newVal);
-                  runInterpolation(newVal);
+                  setShowInterpolationModal(true);
                   setContextMenu(null);
                 }}
               >
