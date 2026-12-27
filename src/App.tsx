@@ -949,6 +949,8 @@ interface OnTheFlyPredictionModel {
   roughAmpsA: number[];
   roughAmpsB: number[];
   hasRoughHarm: boolean;
+  stlTimesMs: number[];
+  stlValues: number[];
 }
 
 const computeMedian = (arr: number[]): number => {
@@ -974,20 +976,7 @@ const selectPredictionAnchor = (
   diffs.sort((a, b) => a - b);
   const medDtMs = diffs.length > 0 ? diffs[Math.floor(diffs.length / 2)] : 3600000;
 
-  // Priority 1: Trailing 1-year window with >= 80% completeness
-  const yearMs = 365 * 24 * 3600000;
-  if (totalSpanHours >= 365 * 24) {
-    const cutoffMs = totalEndMs - yearMs;
-    let startIdx = 0;
-    while (startIdx < samples.length && samples[startIdx].timeMs < cutoffMs) startIdx++;
-    const trailing = samples.slice(startIdx);
-    const expectedTrailing = Math.max(1, Math.round(yearMs / medDtMs) + 1);
-    if (trailing.length >= 12 && trailing.length / expectedTrailing >= 0.8) {
-      return { anchor: trailing, didPrioritize: trailing.length < samples.length };
-    }
-  }
-
-  // Priority 2: Most recent substantial continuous high-completeness segment (never split at Jan 1)
+  // Prioritize the longest recent substantial continuous segment (no 1-year truncation)
   const realGapMs = Math.max(72 * 3600000, Math.min(7 * 24 * 3600000, medDtMs * 24));
   const segs: { seg: PrioritySegmentSample[]; durHours: number; completeness: number }[] = [];
   let cur: PrioritySegmentSample[] = [samples[0]];
@@ -1014,7 +1003,8 @@ const selectPredictionAnchor = (
     for (let i = 0; i < eligible.length; i++) {
       if (eligible[i].durHours > maxDur) maxDur = eligible[i].durHours;
     }
-    const substantialThreshold = Math.max(14 * 24, Math.min(180 * 24, maxDur * 0.5));
+    // Keep segments that span at least 50% of the longest continuous record, then prefer high completeness & most recent
+    const substantialThreshold = Math.max(14 * 24, maxDur * 0.5);
     const substantial = eligible.filter(s => s.durHours >= substantialThreshold);
     const highComp = substantial.filter(s => s.completeness >= 0.8);
     const midComp = substantial.filter(s => s.completeness >= 0.6);
@@ -1026,6 +1016,132 @@ const selectPredictionAnchor = (
     }
   }
   return { anchor: chosen.seg, didPrioritize: chosen.seg.length < samples.length };
+};
+
+// Compute a smooth, non-linear STL trend curve (de-tided daily medians + tricube LOESS) across the entire span
+const computeStlTrendCurve = (
+  samples: PrioritySegmentSample[],
+  baseTimeRef: number,
+  roughFreqs: number[],
+  roughAmpsA: number[],
+  roughAmpsB: number[],
+  hasRoughHarm: boolean
+): { stlTimesMs: number[]; stlValues: number[] } => {
+  if (samples.length < 4) return { stlTimesMs: [], stlValues: [] };
+
+  const dayMs = 86400000;
+  const sampleStep = samples.length > 60000 ? Math.ceil(samples.length / 60000) : 1;
+  const dayBins: { tMs: number; y: number }[] = [];
+  let curDay = Math.floor(samples[0].timeMs / dayMs);
+  let dVals: number[] = [];
+  let dTimeSum = 0;
+
+  const flushDay = () => {
+    if (!dVals.length) return;
+    dayBins.push({ tMs: dTimeSum / dVals.length, y: computeMedian(dVals) });
+    dVals = [];
+    dTimeSum = 0;
+  };
+
+  for (let i = 0; i < samples.length; i += sampleStep) {
+    const s = samples[i];
+    let v = s.value;
+    if (hasRoughHarm) {
+      const tH = (s.timeMs - baseTimeRef) / 3600000;
+      let tide = 0;
+      for (let k = 0; k < roughFreqs.length; k++) {
+        const arg = roughFreqs[k] * tH;
+        tide += roughAmpsA[k] * Math.cos(arg) + roughAmpsB[k] * Math.sin(arg);
+      }
+      v -= tide;
+    }
+    if (!Number.isFinite(v)) continue;
+    const dayIdx = Math.floor(s.timeMs / dayMs);
+    if (dayIdx !== curDay) {
+      flushDay();
+      curDay = dayIdx;
+    }
+    dVals.push(v);
+    dTimeSum += s.timeMs;
+  }
+  flushDay();
+
+  const nDays = dayBins.length;
+  if (nDays < 3) {
+    return {
+      stlTimesMs: dayBins.map(d => d.tMs),
+      stlValues: dayBins.map(d => d.y)
+    };
+  }
+
+  const startMs = dayBins[0].tMs;
+  const endMs = dayBins[nDays - 1].tMs;
+  const totalSpanDays = Math.max(1, (endMs - startMs) / dayMs);
+  // 1-year STL window for multi-year datasets; adaptive shorter window for sub-2-year records
+  const windowDays = totalSpanDays >= 730
+    ? 365
+    : Math.max(45, Math.min(365, totalSpanDays * 0.45));
+  const halfWinMs = (windowDays * dayMs) * 0.5;
+  const halfWinDays = windowDays * 0.5;
+
+  // Evaluate STL LOESS at evenly spaced nodes (plus exact start/end) so lookup is fast & smooth
+  const targetCount = Math.min(360, Math.max(24, nDays));
+  const stlTimesMs: number[] = [];
+  const stlValues: number[] = [];
+  let leftPtr = 0;
+  let rightPtr = 0;
+
+  for (let g = 0; g < targetCount; g++) {
+    const tCenter = targetCount === 1
+      ? startMs
+      : startMs + ((endMs - startMs) * g) / (targetCount - 1);
+
+    // Advance sliding window pointers over sorted dayBins
+    while (leftPtr < nDays && dayBins[leftPtr].tMs < tCenter - halfWinMs) leftPtr++;
+    if (rightPtr < leftPtr) rightPtr = leftPtr;
+    while (rightPtr < nDays && dayBins[rightPtr].tMs <= tCenter + halfWinMs) rightPtr++;
+
+    const count = rightPtr - leftPtr;
+    if (count === 0) continue;
+
+    let sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+    let minY = Infinity, maxY = -Infinity;
+    for (let j = leftPtr; j < rightPtr; j++) {
+      const dxDays = (dayBins[j].tMs - tCenter) / dayMs;
+      const u = Math.min(1, Math.abs(dxDays) / Math.max(1, halfWinDays));
+      const t = 1 - u * u * u;
+      const w = t * t * t; // tricube weight
+      if (w <= 0) continue;
+      const y = dayBins[j].y;
+      sw += w;
+      sx += w * dxDays;
+      sy += w * y;
+      sxx += w * dxDays * dxDays;
+      sxy += w * dxDays * y;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+
+    if (sw <= 0) continue;
+    const meanX = sx / sw;
+    const varX = sxx / sw - meanX * meanX;
+    let val = sy / sw;
+    // Use degree-1 local linear fit when window has healthy time spread (eliminates edge lag)
+    const denom = sw * sxx - sx * sx;
+    if (count >= 10 && varX >= Math.pow(halfWinDays * 0.25, 2) && Math.abs(denom) > 1e-12) {
+      const slope = (sw * sxy - sx * sy) / denom;
+      const intercept = (sy - slope * sx) / sw;
+      const pad = Math.max(0.05, (maxY - minY) * 0.15);
+      val = Math.max(minY - pad, Math.min(maxY + pad, intercept));
+    }
+
+    if (Number.isFinite(val)) {
+      stlTimesMs.push(tCenter);
+      stlValues.push(val);
+    }
+  }
+
+  return { stlTimesMs, stlValues };
 };
 
 const fitRobustLinearTrend = (
@@ -1200,6 +1316,18 @@ const fitOnTheFlyPredictionModel = (
   }
 
   const hasRoughHarm = !predIsInsufficient && roughSolution.length > 0 && roughCompsToFit.length > 0;
+  const roughFreqs = roughCompsToFit.map(comp => 2 * Math.PI * (HARMONIC_FREQS[comp]?.f || 0));
+  const roughAmpsA = roughCompsToFit.map((_, i) => roughSolution[1 + 2 * i] || 0);
+  const roughAmpsB = roughCompsToFit.map((_, i) => roughSolution[1 + 2 * i + 1] || 0);
+  const { stlTimesMs, stlValues } = computeStlTrendCurve(
+    samples,
+    baseTimeRef,
+    roughFreqs,
+    roughAmpsA,
+    roughAmpsB,
+    hasRoughHarm
+  );
+
   return {
     sourceSensor,
     roughZ0,
@@ -1209,11 +1337,34 @@ const fitOnTheFlyPredictionModel = (
     predMidH,
     baseTimeRef,
     didPrioritize,
-    roughFreqs: roughCompsToFit.map(comp => 2 * Math.PI * (HARMONIC_FREQS[comp]?.f || 0)),
-    roughAmpsA: roughCompsToFit.map((_, i) => roughSolution[1 + 2 * i] || 0),
-    roughAmpsB: roughCompsToFit.map((_, i) => roughSolution[1 + 2 * i + 1] || 0),
-    hasRoughHarm
+    roughFreqs,
+    roughAmpsA,
+    roughAmpsB,
+    hasRoughHarm,
+    stlTimesMs,
+    stlValues
   };
+};
+
+const evaluateStlTrendAt = (model: OnTheFlyPredictionModel, timeMs: number): number | null => {
+  const xs = model.stlTimesMs;
+  const ys = model.stlValues;
+  const n = xs.length;
+  if (n === 0) return null;
+  if (n === 1) return ys[0];
+  if (timeMs <= xs[0]) return ys[0];
+  if (timeMs >= xs[n - 1]) return ys[n - 1];
+  let lo = 0;
+  let hi = n - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (xs[mid] <= timeMs) lo = mid;
+    else hi = mid;
+  }
+  const span = xs[hi] - xs[lo];
+  if (span <= 0) return ys[lo];
+  const t = (timeMs - xs[lo]) / span;
+  return ys[lo] + t * (ys[hi] - ys[lo]);
 };
 
 const evaluatePredictionAt = (
@@ -1222,10 +1373,15 @@ const evaluatePredictionAt = (
   mode: 'trend' | 'detrended' = 'trend'
 ): number => {
   const tHour = (timeMs - model.baseTimeRef) / 3600000;
-  // Backcast & forecast freely across the entire loaded time span when mode === 'trend'
-  let val = mode === 'detrended'
-    ? model.roughZ0
-    : (model.roughZ0 + model.predSlope * (tHour - model.predMidH));
+  let val: number;
+  if (mode === 'detrended') {
+    val = model.roughZ0;
+  } else {
+    const stlVal = evaluateStlTrendAt(model, timeMs);
+    val = stlVal !== null
+      ? stlVal
+      : (model.roughZ0 + model.predSlope * (tHour - model.predMidH));
+  }
   if (model.hasRoughHarm) {
     for (let i = 0; i < model.roughFreqs.length; i++) {
       const arg = model.roughFreqs[i] * tHour;
