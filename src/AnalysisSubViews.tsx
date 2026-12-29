@@ -13,6 +13,8 @@ import {
   TrendingUp,
   Calendar,
   Undo2,
+  Redo2,
+  Trash2,
   ZoomOut,
   Scan,
   Move,
@@ -44,7 +46,11 @@ import {
   getMoonEvents
 } from './tideUtils';
 
-export function OutlierView({ records, threshold, setThreshold, manualMin, setManualMin, manualMax, setManualMax, useZScoreOutlier, setUseZScoreOutlier, useManualOutlier, setUseManualOutlier, onUpdate }: any) {
+export function OutlierView({ records, threshold, setThreshold, manualMin, setManualMin, manualMax, setManualMax, useZScoreOutlier, setUseZScoreOutlier, useManualOutlier, setUseManualOutlier, onUpdate, onDeleteOutliers, undoCount = 0, redoCount = 0, onUndo, onRedo }: any) {
+  const flaggedOutlierCount = useMemo(
+    () => records.filter((r: any) => r.isOutlier && typeof r.raw === 'number' && Number.isFinite(r.raw)).length,
+    [records]
+  );
   return (
     <div className="bg-white rounded-2xl border border-[#e2e8f0] p-6 space-y-6 shadow-sm overflow-hidden">
        <div className="flex items-center gap-4">
@@ -128,12 +134,48 @@ export function OutlierView({ records, threshold, setThreshold, manualMin, setMa
             </div>
           </div>
 
-          <button 
-            onClick={onUpdate}
-            className="w-full py-4 bg-[#1e293b] text-white rounded-xl text-xs font-bold flex items-center justify-center gap-3 hover:bg-black transition-all shadow-md active:scale-95 uppercase tracking-wider"
-          >
-            <RefreshCw size={16} /> Update Outlier Check
-          </button>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button 
+              onClick={onUpdate}
+              className="w-full py-4 bg-[#1e293b] text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2.5 hover:bg-black transition-all shadow-md active:scale-95 uppercase tracking-wider cursor-pointer"
+            >
+              <RefreshCw size={16} /> Update Outlier Check
+            </button>
+            <button 
+              onClick={onDeleteOutliers}
+              disabled={flaggedOutlierCount === 0}
+              className={`w-full py-4 rounded-xl text-xs font-bold flex items-center justify-center gap-2.5 transition-all shadow-md uppercase tracking-wider ${
+                flaggedOutlierCount > 0
+                  ? 'bg-rose-600 hover:bg-rose-700 text-white active:scale-95 cursor-pointer'
+                  : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed shadow-none'
+              }`}
+              title="Hapus semua data yang saat ini terflag sebagai outlier"
+            >
+              <Trash2 size={16} /> Hapus Outlier{flaggedOutlierCount > 0 ? ` (${flaggedOutlierCount})` : ''}
+            </button>
+          </div>
+          {(undoCount > 0 || redoCount > 0) && (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {undoCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onUndo}
+                  className="px-3.5 py-2 bg-amber-50 hover:bg-amber-100 text-amber-700 text-xs font-bold rounded-lg flex items-center gap-1.5 transition-colors border border-amber-200 cursor-pointer"
+                >
+                  <Undo2 size={14} /> Undo Delete/Mod ({undoCount})
+                </button>
+              )}
+              {redoCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onRedo}
+                  className="px-3.5 py-2 bg-sky-50 hover:bg-sky-100 text-sky-700 text-xs font-bold rounded-lg flex items-center gap-1.5 transition-colors border border-sky-200 cursor-pointer"
+                >
+                  <Redo2 size={14} /> Redo Delete/Mod ({redoCount})
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-col gap-3 justify-center">
@@ -141,8 +183,8 @@ export function OutlierView({ records, threshold, setThreshold, manualMin, setMa
                 <div className="text-[9px] font-black text-slate-400 uppercase mb-3 tracking-widest font-display">Statistik Outlier</div>
                 <div className="flex flex-col divide-y divide-slate-100">
                    <div className="pb-4">
-                       <div className="text-3xl font-mono font-black text-slate-800 leading-none">{records.filter((r:any) => r.isOutlier).length}</div>
-                       <div className="text-[10px] font-black text-amber-500 uppercase mt-2 tracking-widest">Data Dibuang</div>
+                       <div className="text-3xl font-mono font-black text-slate-800 leading-none">{flaggedOutlierCount}</div>
+                       <div className="text-[10px] font-black text-amber-500 uppercase mt-2 tracking-widest">Data Terflag Outlier</div>
                    </div>
                    <div className="pt-4">
                        <div className="text-3xl font-mono font-black text-emerald-700 leading-none">{records.filter((r:any) => !r.isOutlier).length}</div>

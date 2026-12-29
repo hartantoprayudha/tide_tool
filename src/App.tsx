@@ -45,7 +45,8 @@ import {
   Filter,
   Scan,
   Move,
-  Undo2
+  Undo2,
+  Redo2
 } from 'lucide-react';
 import ConnectView from './ConnectView';
 import SummarizeView from './SummarizeView';
@@ -1400,6 +1401,7 @@ interface PartialModifier {
   timeOffset?: number;
   referenceSensor?: string;
   action?: 'modify' | 'delete';
+  deleteTimes?: number[];
 }
 
 export default function App() {
@@ -1423,6 +1425,7 @@ export default function App() {
     forceUpdate();
   };
   const [modifiers, setModifiers] = useState<PartialModifier[]>([]);
+  const [redoModifiers, setRedoModifiers] = useState<PartialModifier[]>([]);
   const [fileName, setFileName] = useState<string>("");
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -1834,6 +1837,9 @@ export default function App() {
         const fmts = ['dd/MM/yyyy HH:mm:ss', 'dd/MM/yyyy HH:mm', 'dd-MM-yyyy HH:mm:ss', 'dd-MM-yyyy HH:mm', 'yyyy-MM-dd HH:mm:ss', 'yyyy-MM-dd HH:mm', 'ddMMyyyy HH:mm', 'ddMMyyyy HHmm', 'dd/MM/yyyy HH.mm'];
         const sqlRegex = /^(\d{4})[-\/](\d{2})[-\/](\d{2})(?:T|\s)(\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(?:Z)?$/;
         const hasActiveMods = activeMods.length > 0;
+        const deleteTimeSets: Map<number, Set<number>> | null = hasActiveMods && activeMods.some(m => m.deleteTimes && m.deleteTimes.length > 0)
+          ? new Map(activeMods.map((m, idx) => (m.deleteTimes && m.deleteTimes.length > 0 ? [idx, new Set(m.deleteTimes)] : null)).filter((x): x is [number, Set<number>] => x !== null))
+          : null;
         const sensorsCount = sensorsList.length;
         const sensorIsCm = sensorsList.map(s => s.toLowerCase().includes('(cm)'));
 
@@ -1925,7 +1931,8 @@ export default function App() {
                   if (hasActiveMods) {
                       for (let mIdx = 0; mIdx < activeMods.length; mIdx++) {
                           const mod = activeMods[mIdx];
-                          if (mod.sensor === s && unmodifiedDateMs >= mod.startMs && unmodifiedDateMs <= mod.endMs) {
+                          const dtSet = deleteTimeSets?.get(mIdx);
+                          if (mod.sensor === s && unmodifiedDateMs >= mod.startMs && unmodifiedDateMs <= mod.endMs && (!dtSet || dtSet.has(unmodifiedDateMs))) {
                               if (mod.action === 'delete') {
                                   sValRaw = NaN;
                               } else {
@@ -1955,7 +1962,8 @@ export default function App() {
           if (!isNaN(valRaw) && hasActiveMods) {
               for (let mIdx = 0; mIdx < activeMods.length; mIdx++) {
                   const mod = activeMods[mIdx];
-                  if (mod.sensor === currentSensor && unmodifiedDateMs >= mod.startMs && unmodifiedDateMs <= mod.endMs) {
+                  const dtSet = deleteTimeSets?.get(mIdx);
+                  if (mod.sensor === currentSensor && unmodifiedDateMs >= mod.startMs && unmodifiedDateMs <= mod.endMs && (!dtSet || dtSet.has(unmodifiedDateMs))) {
                       if (mod.action === 'delete') {
                           valRaw = NaN;
                       } else {
@@ -3550,6 +3558,7 @@ export default function App() {
         setFetchedSqlQuery(null);
         setRawData(mergedData);
         setModifiers([]); // Reset modifiers on new file load
+        setRedoModifiers([]);
         setVerticalOffset(0);
         setTimeOffset(0);
         setSensorVerticalOffsets({});
@@ -4607,6 +4616,7 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                       }
                       setVisibleSensors(columns);
                       setModifiers([]);
+                      setRedoModifiers([]);
                       setVerticalOffset(0);
                       setTimeOffset(0);
                       setSensorVerticalOffsets({});
@@ -4703,6 +4713,50 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                     setVisibleSensors={setVisibleSensors}
                     modifiers={modifiers}
                     setModifiers={setModifiers}
+                    redoModifiers={redoModifiers}
+                    setRedoModifiers={setRedoModifiers}
+                    onDeleteOutliers={(targetSensor: string) => {
+                        const timeSet = new Set<number>();
+                        const cachedArr = validCache?.[targetSensor];
+                        const useCached = Boolean(cachedArr && cachedArr.length === records.length);
+                        for (let i = 0; i < records.length; i++) {
+                            const rec = records[i];
+                            const origMs = (rec as any).origTimeMs ?? rec.timestamp.getTime();
+                            if (useCached) {
+                                const c = cachedArr[i];
+                                if (c?.isOutlier && typeof c.raw === 'number' && Number.isFinite(c.raw)) {
+                                    timeSet.add(origMs);
+                                }
+                            } else if (targetSensor === selectedSensor && rec.isOutlier && typeof rec.raw === 'number' && Number.isFinite(rec.raw)) {
+                                timeSet.add(origMs);
+                            }
+                            const osVal = rec?.outlierSamples?.[targetSensor];
+                            if (typeof osVal === 'number' && Number.isFinite(osVal)) {
+                                timeSet.add(origMs);
+                            }
+                        }
+                        const times = Array.from(timeSet).sort((a, b) => a - b);
+                        if (times.length === 0) return 0;
+                        const mod: PartialModifier = {
+                            startMs: times[0],
+                            endMs: times[times.length - 1],
+                            sensor: targetSensor,
+                            offset: 0,
+                            scale: 1,
+                            action: 'delete',
+                            deleteTimes: times
+                        };
+                        const nextMods = [...modifiers, mod];
+                        setModifiers(nextMods);
+                        setRedoModifiers([]);
+                        const effV = sensorVerticalOffsets[targetSensor] ?? (targetSensor === selectedSensor ? verticalOffset : 0);
+                        const effT = sensorTimeOffsets[targetSensor] ?? (targetSensor === selectedSensor ? timeOffset : 0);
+                        if (targetSensor !== selectedSensor) setSelectedSensor(targetSensor);
+                        setVerticalOffset(effV);
+                        setTimeOffset(effT);
+                        runAnalysis(rawData, targetSensor, effV, effT, nextMods, isDeTiding, combinationSettings, interpolationSettings, false, undefined, harmonicMethod, sensorPembersihanActive[targetSensor] || false, sensorFilterActive[targetSensor] || false);
+                        return times.length;
+                    }}
                     verticalOffset={verticalOffset}
                     setVerticalOffset={setVerticalOffset}
                     timeOffset={timeOffset}
@@ -4736,6 +4790,7 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                         setSensorVerticalOffsets({});
                         setSensorTimeOffsets({});
                         setModifiers([]);
+                        setRedoModifiers([]);
                         setCombinationSettings({ enabled: false, referenceSensor: '', sourceSensors: [] });
                         setInterpolationSettings(DEFAULT_INTERPOLATION_SETTINGS);
                         setValidCache({});
@@ -4823,7 +4878,58 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
                       onUpdate={() => { 
                           setIsPembersihanActive(true);
                           runAnalysis(rawData, selectedSensor, verticalOffset, timeOffset, modifiers, isDeTiding, combinationSettings, interpolationSettings, false, undefined, harmonicMethod, true, isFilterActive); 
-                      }} 
+                      }}
+                      onDeleteOutliers={() => {
+                          const times: number[] = [];
+                          for (let i = 0; i < records.length; i++) {
+                              const r = records[i];
+                              if (r.isOutlier && typeof r.raw === 'number' && Number.isFinite(r.raw)) {
+                                  times.push((r as any).origTimeMs ?? r.timestamp.getTime());
+                              }
+                          }
+                          if (times.length === 0) return;
+                          times.sort((a, b) => a - b);
+                          const nextMods: PartialModifier[] = [
+                              ...modifiers,
+                              {
+                                  startMs: times[0],
+                                  endMs: times[times.length - 1],
+                                  sensor: selectedSensor,
+                                  offset: 0,
+                                  scale: 1,
+                                  action: 'delete',
+                                  deleteTimes: times
+                              }
+                          ];
+                          setModifiers(nextMods);
+                          setRedoModifiers([]);
+                          runAnalysis(rawData, selectedSensor, verticalOffset, timeOffset, nextMods, isDeTiding, combinationSettings, interpolationSettings, false, undefined, harmonicMethod, isPembersihanActive, isFilterActive);
+                      }}
+                      undoCount={modifiers.length}
+                      redoCount={redoModifiers.length}
+                      onUndo={() => {
+                          if (modifiers.length === 0) return;
+                          const popped = modifiers[modifiers.length - 1];
+                          const nextMods = modifiers.slice(0, -1);
+                          setModifiers(nextMods);
+                          setRedoModifiers(prev => [...prev, popped]);
+                          const targetSensor = popped.sensor || selectedSensor;
+                          const effV = sensorVerticalOffsets[targetSensor] ?? (targetSensor === selectedSensor ? verticalOffset : 0);
+                          const effT = sensorTimeOffsets[targetSensor] ?? (targetSensor === selectedSensor ? timeOffset : 0);
+                          runAnalysis(rawData, targetSensor, effV, effT, nextMods, isDeTiding, combinationSettings, interpolationSettings, false, undefined, harmonicMethod, sensorPembersihanActive[targetSensor] || false, sensorFilterActive[targetSensor] || false);
+                      }}
+                      onRedo={() => {
+                          if (redoModifiers.length === 0) return;
+                          const restored = redoModifiers[redoModifiers.length - 1];
+                          const nextRedo = redoModifiers.slice(0, -1);
+                          const nextMods = [...modifiers, restored];
+                          setModifiers(nextMods);
+                          setRedoModifiers(nextRedo);
+                          const targetSensor = restored.sensor || selectedSensor;
+                          const effV = sensorVerticalOffsets[targetSensor] ?? (targetSensor === selectedSensor ? verticalOffset : 0);
+                          const effT = sensorTimeOffsets[targetSensor] ?? (targetSensor === selectedSensor ? timeOffset : 0);
+                          runAnalysis(rawData, targetSensor, effV, effT, nextMods, isDeTiding, combinationSettings, interpolationSettings, false, undefined, harmonicMethod, sensorPembersihanActive[targetSensor] || false, sensorFilterActive[targetSensor] || false);
+                      }}
                     />
                     <FilterView 
                        type={filterType}
@@ -5357,7 +5463,7 @@ Dokumen dan pemodelan ini dirancang mengikuti pedoman IHO (International Hydrogr
 
 // --- SUB-VIEWS ---
 
-function DashboardView({ records, z0, trend, datums, harmonicResults, predictions, useTrendInPrediction, title, stationId, sessionDbCreds, fetchedSqlQuery, availableSensors, selectedSensor, setSelectedSensor, onSelectSensor, onNavigateToValidate, onNavigateToConnect, rawData, validCache, runAnalysis, setRecords, visibleSensors, setVisibleSensors, modifiers, setModifiers, verticalOffset, setVerticalOffset, timeOffset, setTimeOffset, sensorVerticalOffsets, setSensorVerticalOffsets, sensorTimeOffsets, setSensorTimeOffsets, sensorPembersihanActive, sensorFilterActive, predictionSourceSensor, setPredictionSourceSensor, harmonicMethod, onReset, isDeTiding, setIsDeTiding, combinationSettings, setCombinationSettings, setShowCombinationModal, interpolationSettings, setInterpolationSettings, setShowInterpolationModal, runInterpolation, viewState, setViewState, externalWarning, clearExternalWarning }: any) {
+function DashboardView({ records, z0, trend, datums, harmonicResults, predictions, useTrendInPrediction, title, stationId, sessionDbCreds, fetchedSqlQuery, availableSensors, selectedSensor, setSelectedSensor, onSelectSensor, onNavigateToValidate, onNavigateToConnect, rawData, validCache, runAnalysis, setRecords, visibleSensors, setVisibleSensors, modifiers, setModifiers, redoModifiers = [], setRedoModifiers, onDeleteOutliers, verticalOffset, setVerticalOffset, timeOffset, setTimeOffset, sensorVerticalOffsets, setSensorVerticalOffsets, sensorTimeOffsets, setSensorTimeOffsets, sensorPembersihanActive, sensorFilterActive, predictionSourceSensor, setPredictionSourceSensor, harmonicMethod, onReset, isDeTiding, setIsDeTiding, combinationSettings, setCombinationSettings, setShowCombinationModal, interpolationSettings, setInterpolationSettings, setShowInterpolationModal, runInterpolation, viewState, setViewState, externalWarning, clearExternalWarning }: any) {
   const {
     isControlsOpen,
     hiddenLines,
@@ -5993,6 +6099,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
       }
     ];
     setModifiers(newMods);
+    setRedoModifiers?.([]);
     applyModificationWithSensor(targetSensor, newMods, { overridePredictedLevels: predSeries });
     setFitResult({
       success: true,
@@ -7001,6 +7108,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
           if (!isNaN(ts)) {
               const newMods = [...modifiers, { startMs: ts, endMs: ts, sensor: targetSensor, offset: 0, scale: 1, action: 'delete' as const }];
               setModifiers(newMods);
+              setRedoModifiers?.([]);
               applyModificationWithSensor(targetSensor, newMods);
           }
         }
@@ -7025,6 +7133,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
       if (targetSensor) {
         const newMods = [...modifiers, { startMs, endMs, sensor: targetSensor, offset: 0, scale: 1, action: 'delete' as const }];
         setModifiers(newMods);
+        setRedoModifiers?.([]);
         applyModificationWithSensor(targetSensor, newMods);
       }
     }
@@ -7116,6 +7225,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
 
     const newMods = [...modifiers, { startMs, endMs, sensor: targetSensor, offset: localOffset, scale: 1 }];
     setModifiers(newMods);
+    setRedoModifiers?.([]);
     applyModificationWithSensor(targetSensor, newMods);
     const appliedVal = localOffset;
     setLocalOffset(0);
@@ -7134,6 +7244,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
 
     const newMods = [...modifiers, { startMs, endMs, sensor: targetSensor, offset: 0, scale: 1, timeOffset: localTimeOffset }];
     setModifiers(newMods);
+    setRedoModifiers?.([]);
     applyModificationWithSensor(targetSensor, newMods);
     const appliedVal = localTimeOffset;
     setLocalTimeOffset(0);
@@ -7319,6 +7430,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
 
     const newMods = [...modifiers, ...detectedMods];
     setModifiers(newMods);
+    setRedoModifiers?.([]);
     applyModificationWithSensor(targetSensor, newMods);
     showFeedback(`Auto Time-Offset selesai pada ${targetSensor}: ${detectedMods.length} segmen diselaraskan (${summaryItems.slice(0, 4).join(', ')}${summaryItems.length > 4 ? ', ...' : ''}).`);
   };
@@ -7364,20 +7476,35 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
 
     const newMods = [...modifiers, { startMs, endMs, sensor: targetSensor, offset: 0, scale: scaleFactor, referenceSensor: scaleReference || undefined }];
     setModifiers(newMods);
+    setRedoModifiers?.([]);
     applyModificationWithSensor(targetSensor, newMods);
     showFeedback(`Faktor skala ${scaleFactor} diterapkan pada ${zoomDomain ? 'area zoom' : 'seluruh data'} untuk sensor ${targetSensor}.`);
   };
 
   const undoModifier = () => {
       if (modifiers.length === 0) return;
+      const popped = modifiers[modifiers.length - 1];
       const newMods = modifiers.slice(0, -1);
       setModifiers(newMods);
-      const targetSensor = activeEditSensor || selectedSensor;
+      setRedoModifiers?.((prev: PartialModifier[]) => [...prev, popped]);
+      const targetSensor = popped?.sensor || activeEditSensor || selectedSensor;
+      applyModificationWithSensor(targetSensor, newMods);
+  };
+
+  const redoModifier = () => {
+      if (!redoModifiers || redoModifiers.length === 0) return;
+      const restored = redoModifiers[redoModifiers.length - 1];
+      const nextRedo = redoModifiers.slice(0, -1);
+      const newMods = [...modifiers, restored];
+      setModifiers(newMods);
+      setRedoModifiers?.(nextRedo);
+      const targetSensor = restored?.sensor || activeEditSensor || selectedSensor;
       applyModificationWithSensor(targetSensor, newMods);
   };
 
   const resetModifiers = () => {
       setModifiers([]);
+      setRedoModifiers?.([]);
       const targetSensor = activeEditSensor || selectedSensor;
       applyModificationWithSensor(targetSensor, []);
   };
@@ -7926,10 +8053,17 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                 </div>
                 <div className="flex items-center justify-between mt-1">
                     <p className="text-[9px] text-amber-600/70 italic leading-tight">Apply to zoomed area.</p>
-                    {modifiers.length > 0 && (
+                    {(modifiers.length > 0 || redoModifiers.length > 0) && (
                         <div className="flex items-center gap-1">
-                            <button onClick={undoModifier} className="text-[9px] font-bold px-1.5 py-0.5 bg-amber-200/50 text-amber-700 rounded hover:bg-amber-200 transition-colors">Undo</button>
-                            <button onClick={resetModifiers} className="text-[9px] font-bold px-1.5 py-0.5 bg-rose-100 text-rose-600 rounded hover:bg-rose-200 transition-colors">Reset</button>
+                            {modifiers.length > 0 && (
+                                <button onClick={undoModifier} className="text-[9px] font-bold px-1.5 py-0.5 bg-amber-200/50 text-amber-700 rounded hover:bg-amber-200 transition-colors">Undo ({modifiers.length})</button>
+                            )}
+                            {redoModifiers.length > 0 && (
+                                <button onClick={redoModifier} className="text-[9px] font-bold px-1.5 py-0.5 bg-sky-100 text-sky-700 rounded hover:bg-sky-200 transition-colors">Redo ({redoModifiers.length})</button>
+                            )}
+                            {modifiers.length > 0 && (
+                                <button onClick={resetModifiers} className="text-[9px] font-bold px-1.5 py-0.5 bg-rose-100 text-rose-600 rounded hover:bg-rose-200 transition-colors">Reset</button>
+                            )}
                         </div>
                     )}
                 </div>
@@ -8134,8 +8268,13 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
             </div>
 
             {modifiers.length > 0 && (
-              <button onClick={undoModifier} className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-600 text-xs font-bold rounded-lg flex items-center gap-1 transition-colors shadow-sm border border-amber-200">
-                Undo Delete/Mod
+              <button onClick={undoModifier} className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-600 text-xs font-bold rounded-lg flex items-center gap-1 transition-colors shadow-sm border border-amber-200" title="Undo perubahan/penghapusan terakhir">
+                <Undo2 size={13} /> Undo Delete/Mod ({modifiers.length})
+              </button>
+            )}
+            {redoModifiers.length > 0 && (
+              <button onClick={redoModifier} className="px-3 py-1.5 bg-sky-50 hover:bg-sky-100 text-sky-700 text-xs font-bold rounded-lg flex items-center gap-1 transition-colors shadow-sm border border-sky-200" title="Redo perubahan/penghapusan yang dibatalkan">
+                <Redo2 size={13} /> Redo Delete/Mod ({redoModifiers.length})
               </button>
             )}
             
@@ -8456,11 +8595,29 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                   if (startMs !== undefined && endMs !== undefined) {
                       const newMods = [...modifiers, { startMs, endMs, sensor: targetSensor, offset: 0, scale: 1, action: 'delete' as const }];
                       setModifiers(newMods);
+                      setRedoModifiers?.([]);
                       applyModificationWithSensor(targetSensor, newMods);
                   }
                 }}
               >
                 <span>Delete</span>
+              </button>
+              <button 
+                className="w-full text-left px-4 py-2 font-semibold text-slate-700 hover:bg-rose-50 hover:text-rose-600 transition-colors flex items-center gap-2"
+                onClick={() => {
+                  const targetSensor = getSingleTargetSensorOrWarn();
+                  setContextMenu(null);
+                  if (!targetSensor || !onDeleteOutliers) return;
+                  const deletedCount = onDeleteOutliers(targetSensor);
+                  if (deletedCount > 0) {
+                    showFeedback(`${deletedCount} data outlier pada ${targetSensor} berhasil dihapus.`);
+                  } else {
+                    showFeedback(`Tidak ada data outlier yang terflag pada ${targetSensor}.`);
+                  }
+                }}
+              >
+                <Trash2 size={14} className="text-rose-600" />
+                <span>Hapus Outlier</span>
               </button>
               <button 
                 className="w-full text-left px-4 py-2 font-semibold text-slate-700 hover:bg-slate-100 hover:text-sky-600 transition-colors flex items-center gap-2"
@@ -8479,7 +8636,20 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                   setContextMenu(null);
                 }}
               >
-                <span>Undo Delete/Mod</span>
+                <Undo2 size={14} className="text-amber-600" />
+                <span>Undo Delete/Mod ({modifiers.length})</span>
+              </button>
+              )}
+              {redoModifiers.length > 0 && (
+              <button 
+                className="w-full text-left px-4 py-2 font-semibold text-slate-700 hover:bg-sky-50 hover:text-sky-700 transition-colors flex items-center gap-2"
+                onClick={() => {
+                  redoModifier();
+                  setContextMenu(null);
+                }}
+              >
+                <Redo2 size={14} className="text-sky-600" />
+                <span>Redo Delete/Mod ({redoModifiers.length})</span>
               </button>
               )}
             </div>
@@ -8570,6 +8740,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                         if (!isNaN(ts)) {
                             const newMods = [...modifiers, { startMs: ts, endMs: ts, sensor: targetSensor, offset: 0, scale: 1, action: 'delete' as const }];
                             setModifiers(newMods);
+                            setRedoModifiers?.([]);
                             applyModificationWithSensor(targetSensor, newMods);
                         }
                     }
