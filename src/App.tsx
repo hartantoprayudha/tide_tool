@@ -2308,72 +2308,139 @@ export default function App() {
                 const roughAmpsB = roughCompsToFit.map((_, i) => roughSolution[1 + 2 * i + 1] || 0);
                 const hasRoughHarm = !predIsInsufficient && roughSolution.length > 0;
 
-                let residualSumX2 = 0;
-                let residualCount = 0;
+                const nProc = processed.length;
+                const adjRawArr = new Float64Array(nProc);
+                const validRawFlag = new Uint8Array(nProc);
+                const flaggedArr = new Uint8Array(nProc);
+                let totalFiniteRaw = 0;
 
-                for (let idx = 0; idx < processed.length; idx++) {
-                    const r = processed[idx];
-                    const tHour = (r.timestamp.getTime() - baseTimeRef) / 3600000;
-                    const slopeDeltaH = rawPriority.didPrioritize
-                        ? (Math.max(predStartH, Math.min(predEndH, tHour)) - predMidH)
-                        : (tHour - predMidH);
-                    let predictedLevel = roughZ0 + predSlope * slopeDeltaH;
-                    if (hasRoughHarm) {
-                        for (let i = 0; i < roughCompsToFit.length; i++) {
-                            const arg = roughFreqs[i] * tHour;
-                            predictedLevel += roughAmpsA[i] * Math.cos(arg) + roughAmpsB[i] * Math.sin(arg);
+                const evalPredictions = () => {
+                    for (let idx = 0; idx < nProc; idx++) {
+                        const r = processed[idx];
+                        const tHour = (r.timestamp.getTime() - baseTimeRef) / 3600000;
+                        const slopeDeltaH = rawPriority.didPrioritize
+                            ? (Math.max(predStartH, Math.min(predEndH, tHour)) - predMidH)
+                            : (tHour - predMidH);
+                        let pLvl = roughZ0 + predSlope * slopeDeltaH;
+                        if (hasRoughHarm) {
+                            for (let i = 0; i < roughCompsToFit.length; i++) {
+                                const arg = roughFreqs[i] * tHour;
+                                pLvl += roughAmpsA[i] * Math.cos(arg) + roughAmpsB[i] * Math.sin(arg);
+                            }
                         }
+                        (r as any).predictedLevel = pLvl;
                     }
-                    (r as any).predictedLevel = predictedLevel;
-                    if (!isNaN(r.raw)) {
-                        const yrShift = rawPriority.didPrioritize
-                            ? ((rawPriority.yearMeans.get(r.timestamp.getUTCFullYear()) ?? predBaseMean) - predBaseMean)
-                            : 0;
-                        const res = (r.raw - yrShift) - predictedLevel;
-                        residualSumX2 += res * res;
-                        residualCount++;
-                    }
-                }
+                };
 
-                const stdResidual = residualCount > 0 ? Math.sqrt(residualSumX2 / residualCount) : stdRaw;
+                evalPredictions();
 
-                for (let idx = 0; idx < processed.length; idx++) {
+                for (let idx = 0; idx < nProc; idx++) {
                     const r = processed[idx];
                     if (isNaN(r.raw)) {
-                        r.isOutlier = true;
+                        flaggedArr[idx] = 1;
                         continue;
                     }
-                    if (!effectiveUsePembersihan) {
-                        r.isOutlier = false;
-                        continue;
-                    }
-                    const predictedLevel = (r as any).predictedLevel;
+                    validRawFlag[idx] = 1;
+                    totalFiniteRaw++;
                     const yrShift = rawPriority.didPrioritize
                         ? ((rawPriority.yearMeans.get(r.timestamp.getUTCFullYear()) ?? predBaseMean) - predBaseMean)
                         : 0;
-                    const adjustedRaw = r.raw - yrShift;
-                    const residual = Math.abs(adjustedRaw - predictedLevel);
-                    let isStatOutlier = false;
-                    let isHarmonicOutlier = false;
-
-                    if (useZScoreOutlier) {
-                        if (!predIsInsufficient) {
-                            isHarmonicOutlier = residual > (zThreshold * stdResidual);
-                        } else {
-                            isStatOutlier = Math.abs(adjustedRaw - predBaseMean) > (zThreshold * stdRaw);
-                        }
-                        if (adjustedRaw > roughHAT + (zThreshold * stdResidual * 0.5) || adjustedRaw < roughLAT - (zThreshold * stdResidual * 0.5)) {
-                            isHarmonicOutlier = true;
+                    adjRawArr[idx] = r.raw - yrShift;
+                    if (effectiveUsePembersihan && useManualOutlier) {
+                        if ((manualMin !== "" && r.raw < (manualMin as number)) || (manualMax !== "" && r.raw > (manualMax as number))) {
+                            flaggedArr[idx] = 1;
                         }
                     }
+                }
 
-                    let isManualOutlier = false;
-                    if (useManualOutlier) {
-                        if (manualMin !== "" && r.raw < (manualMin as number)) isManualOutlier = true;
-                        if (manualMax !== "" && r.raw > (manualMax as number)) isManualOutlier = true;
+                if (effectiveUsePembersihan && useZScoreOutlier && totalFiniteRaw > 0) {
+                    const minKeepCount = Math.max(12, Math.floor(totalFiniteRaw * 0.2));
+                    const runZScorePass = (): { added: number; kept: number } => {
+                        let sumSqRes = 0, sumY = 0, sumSqY = 0, kept = 0;
+                        for (let idx = 0; idx < nProc; idx++) {
+                            if (flaggedArr[idx]) continue;
+                            const y = adjRawArr[idx];
+                            const res = y - (processed[idx] as any).predictedLevel;
+                            sumSqRes += res * res;
+                            sumY += y;
+                            sumSqY += y * y;
+                            kept++;
+                        }
+                        if (kept <= minKeepCount) return { added: 0, kept };
+                        const curStdRes = Math.sqrt(sumSqRes / kept);
+                        const curMeanY = sumY / kept;
+                        const curStdY = Math.sqrt(Math.max(0, sumSqY / kept - curMeanY * curMeanY));
+                        const resLimit = zThreshold * curStdRes;
+                        const statLimit = zThreshold * curStdY;
+                        const hatLimit = roughHAT + (zThreshold * curStdRes * 0.5);
+                        const latLimit = roughLAT - (zThreshold * curStdRes * 0.5);
+                        let added = 0;
+                        for (let idx = 0; idx < nProc; idx++) {
+                            if (flaggedArr[idx]) continue;
+                            const y = adjRawArr[idx];
+                            const isBad = !predIsInsufficient
+                                ? (Math.abs(y - (processed[idx] as any).predictedLevel) > resLimit || y > hatLimit || y < latLimit)
+                                : (Math.abs(y - curMeanY) > statLimit || y > hatLimit || y < latLimit);
+                            if (isBad) {
+                                flaggedArr[idx] = 1;
+                                added++;
+                                if (kept - added <= minKeepCount) break;
+                            }
+                        }
+                        return { added, kept: kept - added };
+                    };
+
+                    // Up to 2 outer rounds: after clearing extreme spikes in round 0, refit harmonic curve once so residual threshold matches post-delete state
+                    for (let outer = 0; outer < 2; outer++) {
+                        let outerAdded = 0;
+                        for (let iter = 0; iter < 8; iter++) {
+                            const { added } = runZScorePass();
+                            outerAdded += added;
+                            if (added === 0) break;
+                        }
+                        if (outer === 0 && outerAdded > 0 && !predIsInsufficient && hasRoughHarm) {
+                            const cleanPts: { tH: number; y: number }[] = [];
+                            for (let idx = 0; idx < nProc; idx++) {
+                                if (!flaggedArr[idx]) {
+                                    const tH = (processed[idx].timestamp.getTime() - baseTimeRef) / 3600000;
+                                    cleanPts.push({ tH, y: adjRawArr[idx] - predSlope * (tH - predMidH) });
+                                }
+                            }
+                            if (cleanPts.length >= 12) {
+                                const step = cleanPts.length > 12000 ? Math.ceil(cleanPts.length / 12000) : 1;
+                                const tFit: number[] = [];
+                                const yFit: number[] = [];
+                                for (let k = 0; k < cleanPts.length; k += step) {
+                                    tFit.push(cleanPts[k].tH);
+                                    yFit.push(cleanPts[k].y);
+                                }
+                                const nextSol = solveLeastSquares(tFit, yFit, roughCompsToFit);
+                                if (nextSol.length > 0 && Number.isFinite(nextSol[0])) {
+                                    roughSolution = nextSol;
+                                    roughZ0 = nextSol[0];
+                                    let ampSum = 0;
+                                    for (let i = 0; i < roughCompsToFit.length; i++) {
+                                        const a = nextSol[1 + 2 * i] || 0;
+                                        const b = nextSol[1 + 2 * i + 1] || 0;
+                                        roughAmpsA[i] = a;
+                                        roughAmpsB[i] = b;
+                                        ampSum += Math.sqrt(a * a + b * b);
+                                    }
+                                    if (ampSum > 0) {
+                                        roughHAT = roughZ0 + ampSum;
+                                        roughLAT = roughZ0 - ampSum;
+                                    }
+                                    evalPredictions();
+                                    continue;
+                                }
+                            }
+                        }
+                        break;
                     }
+                }
 
-                    r.isOutlier = isStatOutlier || isHarmonicOutlier || isManualOutlier;
+                for (let idx = 0; idx < nProc; idx++) {
+                    processed[idx].isOutlier = !validRawFlag[idx] || (effectiveUsePembersihan && flaggedArr[idx] === 1);
                 }
             } else {
                 for (let idx = 0; idx < processed.length; idx++) {
