@@ -6200,6 +6200,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
   const [isUpdatingNullableCol, setIsUpdatingNullableCol] = useState(false);
   const [dbValidationMsg, setDbValidationMsg] = useState<string>('');
   const [dbExportCopied, setDbExportCopied] = useState(false);
+  const [dbNotNullFallback, setDbNotNullFallback] = useState<'-9999' | '9999'>('-9999');
 
   // Direct Database Connection & Export State
   const [isDbConnected, setIsDbConnected] = useState<boolean>(false);
@@ -6531,7 +6532,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
     interpKey: string | null
   ) => {
     const formatFloatSql = (val: any) => {
-      if (typeof val !== 'number' || isNaN(val) || val === 999 || val === -999) return 'NULL';
+      if (typeof val !== 'number' || isNaN(val) || val === 999 || val === -999 || val === 9999 || val === -9999) return 'NULL';
       return Number(val.toFixed(3)).toString();
     };
 
@@ -6563,31 +6564,26 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         return `'${dtStr}'`;
       }
       if (lower === 'combination') {
-        const cSql = formatFloatSql(combVal);
-        return cSql === 'NULL' && col.Null === 'NO' ? '0' : cSql;
+        return formatFloatSql(combVal);
       }
       if (lower === 'interpolation' || lower === 'intp') {
         const iSql = formatFloatSql(interpVal);
         if (iSql === 'NULL') {
-          return col.Null === 'NO' ? '0' : 'NULL';
+          return col.Null === 'NO' ? dbNotNullFallback : 'NULL';
         }
         return iSql;
       }
       if (lower === 'sensor1') {
-        const v = formatFloatSql(s1Val);
-        return v === 'NULL' && col.Null === 'NO' ? '0' : v;
+        return formatFloatSql(s1Val);
       }
       if (lower === 'sensor2') {
-        const v = formatFloatSql(s2Val);
-        return v === 'NULL' && col.Null === 'NO' ? '0' : v;
+        return formatFloatSql(s2Val);
       }
       if (lower === 'sensor3') {
-        const v = formatFloatSql(s3Val);
-        return v === 'NULL' && col.Null === 'NO' ? '0' : v;
+        return formatFloatSql(s3Val);
       }
       if (lower === 'prediction') {
-        const v = formatFloatSql(predVal);
-        return v === 'NULL' && col.Null === 'NO' ? '0' : v;
+        return formatFloatSql(predVal);
       }
       if (lower === 'createdata' || lower === 'createdate' || lower === 'last_update' || lower === 'lastupdate') {
         return `'${nowUtcStr}'`;
@@ -6607,8 +6603,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
         return cleanSk === lower;
       });
       if (matchedSelectedSensor) {
-        const v = formatFloatSql(getDbRecordVal(r, globalIdx, matchedSelectedSensor));
-        return v === 'NULL' && col.Null === 'NO' ? '0' : v;
+        return formatFloatSql(getDbRecordVal(r, globalIdx, matchedSelectedSensor));
       }
       if (col.Default !== null && col.Default !== undefined) {
         return isNumericType(col.Type) ? String(col.Default) : `'${String(col.Default).replace(/'/g, "''")}'`;
@@ -9609,7 +9604,7 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                           const fl = c.Field.toLowerCase();
                           return fl === 'intp' || fl === 'interpolation';
                         });
-                        const fallbackDisp = interpColMeta?.Null === 'NO' ? '0.0 (NOT NULL)' : 'NULL';
+                        const fallbackDisp = interpColMeta?.Null === 'NO' ? `${dbNotNullFallback} (NOT NULL)` : 'NULL';
                         return (
                           <div className="font-mono font-bold text-rose-700 truncate mt-0.5" title={selectedInterpolatedKeys[0] || fallbackDisp}>
                             {selectedInterpolatedKeys[0] || <span className="text-slate-300 font-normal">{fallbackDisp}</span>}
@@ -9626,18 +9621,29 @@ function DashboardView({ records, z0, trend, datums, harmonicResults, prediction
                         {interpColMeta?.Null === 'NO' && (
                           <div className="mt-2 p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[10.5px] text-amber-900 leading-relaxed flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                             <div>
-                              <strong>Catatan Skema DB:</strong> Kolom <code className="font-mono font-bold">{interpColMeta.Field}</code> pada tabel <code className="font-mono font-bold">{dbTargetTable}</code> di database Anda saat ini bertipe <code className="font-mono font-bold">NOT NULL</code>, sehingga sisa gap yang belum terinterpolasi akan ditulis sebagai <code className="font-mono font-bold">0</code> (berbeda dengan <code className="font-mono font-bold">combination</code> yang mengizinkan <code className="font-mono font-bold">NULL</code>).
+                              <strong>Catatan Skema DB:</strong> Kolom <code className="font-mono font-bold">{interpColMeta.Field}</code> pada tabel <code className="font-mono font-bold">{dbTargetTable}</code> bertipe <code className="font-mono font-bold">NOT NULL</code>, sehingga sisa gap kosong akan diekspor sebagai nilai general outlier <code className="font-mono font-bold">{dbNotNullFallback}</code> (bukan <code className="font-mono font-bold">0</code>).
                             </div>
-                            {isDbConnected && (
-                              <button
-                                type="button"
-                                disabled={isUpdatingNullableCol}
-                                onClick={handleMakeInterpNullable}
-                                className="shrink-0 px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-[10px] font-bold transition-colors disabled:opacity-60"
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <select
+                                value={dbNotNullFallback}
+                                onChange={(e) => setDbNotNullFallback(e.target.value === '9999' ? '9999' : '-9999')}
+                                className="px-2 py-1.5 bg-white border border-amber-300 rounded-lg text-[10px] font-mono font-bold text-amber-900 outline-none"
+                                title="Nilai pengganti NULL untuk kolom NOT NULL"
                               >
-                                {isUpdatingNullableCol ? 'Mengubah...' : `Ubah ${interpColMeta.Field} ke DEFAULT NULL`}
-                              </button>
-                            )}
+                                <option value="-9999">-9999</option>
+                                <option value="9999">9999</option>
+                              </select>
+                              {isDbConnected && (
+                                <button
+                                  type="button"
+                                  disabled={isUpdatingNullableCol}
+                                  onClick={handleMakeInterpNullable}
+                                  className="px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-[10px] font-bold transition-colors disabled:opacity-60"
+                                >
+                                  {isUpdatingNullableCol ? 'Mengubah...' : `Ubah ${interpColMeta.Field} ke DEFAULT NULL`}
+                                </button>
+                              )}
+                            </div>
                           </div>
                         )}
                         {dbTargetTable === 'validdata' && (
